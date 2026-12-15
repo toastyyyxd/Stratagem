@@ -18,12 +18,9 @@
 
     zigwin32gen.url = "github:marlersoft/zigwin32gen";
     zigwin32gen.flake = false;
-
-    rickroll.url = "https://archive.org/download/Rick_Astley_Never_Gonna_Give_You_Up/Rick_Astley_Never_Gonna_Give_You_Up.mp4";
-    rickroll.flake = false;
   };
 
-  outputs = { self, flake-utils, zig2nix, z-wgpu-native, zigwin32gen, rickroll, zls-overlay, ... }:
+  outputs = { self, flake-utils, zig2nix, z-wgpu-native, zigwin32gen, zls-overlay, ... }:
     flake-utils.lib.eachDefaultSystem (system: let
 
       # Environment
@@ -122,7 +119,6 @@
             mkdir -p .nix-deps
             ln -sfn ${z-wgpu-native} .nix-deps/z_wgpu_native
             ln -sfn ${zigwin32Pkg} .nix-deps/zigwin32
-            ln -sfn ${rickroll} .nix-deps/rickroll.mp4
           '';
         };
 
@@ -151,7 +147,6 @@
         default = env.app appDeps "zig build run -- \"$@\"";
         build   = env.app appDeps "zig build \"$@\"";
         test    = env.app appDeps "zig build test -- \"$@\"";
-        docs    = env.app appDeps "zig build docs -- \"$@\"";
         zig2nix = env.app [] "zig2nix \"$@\"";
       };
 
@@ -180,7 +175,6 @@
 
             ln -sfn ${z-wgpu-native} .nix-deps/z_wgpu_native
             ln -sfn ${zigwin32Pkg} .nix-deps/zigwin32
-            ln -sfn ${rickroll} .nix-deps/rickroll.mp4
           '';
         };
       };

@@ -132,23 +132,10 @@
         "type": "github"
       }
     },
-    "rickroll": {
-      "flake": false,
-      "locked": {
-        "narHash": "sha256-bIDJ3V6dGCSyzojXpUR1P/LXsd5CTO8iNrmmo187wJ8=",
-        "type": "file",
-        "url": "https://archive.org/download/Rick_Astley_Never_Gonna_Give_You_Up/Rick_Astley_Never_Gonna_Give_You_Up.mp4"
-      },
-      "original": {
-        "type": "file",
-        "url": "https://archive.org/download/Rick_Astley_Never_Gonna_Give_You_Up/Rick_Astley_Never_Gonna_Give_You_Up.mp4"
-      }
-    },
     "root": {
       "inputs": {
         "flake-utils": "flake-utils",
         "nixpkgs": "nixpkgs",
-        "rickroll": "rickroll",
         "z-wgpu-native": "z-wgpu-native",
         "zig2nix": "zig2nix_2",
         "zigwin32gen": "zigwin32gen",
