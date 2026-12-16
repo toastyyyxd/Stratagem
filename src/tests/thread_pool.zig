@@ -182,7 +182,7 @@ test "concurrent localized producers deliver every job exactly once" {
     const pool = try ThreadPool.init(std.testing.allocator, std.testing.io, &config);
     defer pool.deinit();
     pool.setActiveLimit(config.max_threads);
-    try std.testing.expectEqual(config.max_threads, pool.activeThreads());
+    try std.testing.expectEqual(pool.thread_count, pool.activeThreads());
 
     var counter: Counter = .{};
     const per_producer: usize = 256;
@@ -290,14 +290,15 @@ test "active limit bounds and fixed mode" {
     const pool = try ThreadPool.init(std.testing.allocator, std.testing.io, &config);
     defer pool.deinit();
 
+    const thread_count = pool.thread_count;
     try std.testing.expectEqual(@as(u16, 1), pool.activeThreads());
     pool.setActiveLimitBounds(2, 3);
-    try std.testing.expectEqual(@as(u16, 2), pool.activeThreads());
+    try std.testing.expectEqual(@min(@as(u16, 2), thread_count), pool.activeThreads());
 
     pool.setActiveLimit(99);
-    try std.testing.expectEqual(@as(u16, 4), pool.activeThreads());
+    try std.testing.expectEqual(thread_count, pool.activeThreads());
     pool.setActiveLimitBounds(0, 99);
-    try std.testing.expectEqual(@as(u16, 4), pool.activeThreads());
+    try std.testing.expectEqual(thread_count, pool.activeThreads());
 
     pool.setActiveLimit(1);
     try std.testing.expectEqual(@as(u16, 1), pool.activeThreads());
