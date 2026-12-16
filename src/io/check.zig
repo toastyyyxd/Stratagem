@@ -2316,11 +2316,16 @@ pub fn main() !void {
         if (close_l_probe.errored) failures += 1;
     }
 
-    // Connecting to a bound but non-listening socket has to report
-    // error.ConnectionRefused through every backend's error mapping.
+    // A refused connect has to report error.ConnectionRefused through every
+    // backend's error mapping. We reserve the server port with a bind and then
+    // close it before connecting because macOS drops SYNs to a bound but
+    // non-listening socket, which turns the refusal into a timeout. The client
+    // binds its own port so it cannot reuse the server port as its source.
     {
-        const port: u16 = @intCast(55000 + (@as(u32, sys.processId()) % 4000));
+        const port: u16 = @intCast(55000 + (@as(u32, sys.processId()) % 2000));
+        const client_port: u16 = @intCast(57000 + (@as(u32, sys.processId()) % 2000));
         const endpoint: request_mod.Address = .{ .ipv4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = port } };
+        const client_endpoint: request_mod.Address = .{ .ipv4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = client_port } };
 
         var server_open_probe: RecvProbe = .{};
         var server_open_req: Request = .{
@@ -2351,6 +2356,21 @@ pub fn main() !void {
         const client_fd = handleFromBits(client_open_probe.bytes);
         const client_stream = Stream.fromCompletion(client_fd, &client_open_req);
 
+        var client_bind_probe: RecvProbe = .{};
+        var client_bind_req: Request = undefined;
+        client_stream.fillBind(&client_bind_req, client_endpoint, initContinuation(&client_bind_probe, RecvProbe.onComplete));
+        awaitRequest(&workers[1], &client_bind_req, &client_bind_probe);
+        if (client_bind_probe.errored) {
+            std.debug.print("refused-connect: client bind setup failed error={?}\n", .{client_bind_probe.error_value});
+            failures += 1;
+        }
+
+        var close_server_probe: RecvProbe = .{};
+        var close_server_req: Request = undefined;
+        server_stream.fillClose(&close_server_req, initContinuation(&close_server_probe, RecvProbe.onComplete));
+        awaitRequest(&workers[0], &close_server_req, &close_server_probe);
+        if (close_server_probe.errored) failures += 1;
+
         var connect_probe: RecvProbe = .{};
         var connect_req: Request = undefined;
         client_stream.fillConnect(&connect_req, endpoint, initContinuation(&connect_probe, RecvProbe.onComplete));
@@ -2358,12 +2378,6 @@ pub fn main() !void {
         const refused_ok = connect_probe.error_value != null and connect_probe.error_value.? == error.ConnectionRefused;
         std.debug.print("refused-connect: map_ok={} error={?}\n", .{ refused_ok, connect_probe.error_value });
         if (!connect_probe.errored or !refused_ok) failures += 1;
-
-        var close_server_probe: RecvProbe = .{};
-        var close_server_req: Request = undefined;
-        server_stream.fillClose(&close_server_req, initContinuation(&close_server_probe, RecvProbe.onComplete));
-        awaitRequest(&workers[0], &close_server_req, &close_server_probe);
-        if (close_server_probe.errored) failures += 1;
 
         var close_client_probe: RecvProbe = .{};
         var close_client_req: Request = undefined;
