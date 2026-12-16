@@ -57,34 +57,27 @@ fn isIdentChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_';
 }
 
-/// Writes a cleaned-up version of a type name, preserving pointer symbols.
 fn writeCleanName(self: *Self, comptime name: []const u8) !void {
     var i: usize = 0;
     while (i < name.len) {
         const c = name[i];
-        // keep non-symbol characters
         if (!isIdentChar(c)) {
             try self.writer.writeByte(c);
             i += 1;
             continue;
         }
-        // start of a symbol
         const segment_start = i;
         while (i < name.len) {
             const ch = name[i];
             if (!isIdentChar(ch) and ch != '.' and ch != ' ') break;
             i += 1;
         }
-        // get the last symbol
         const segment = name[segment_start..i];
         const final_name = finalName(segment);
         try self.writer.writeAll(final_name);
     }
 }
 
-/// Returns the final component of a fully qualified name.
-/// - `std.array.List` > `List`
-/// - `symbol` > `symbol` (trims surrounding spaces)
 fn finalName(segment: []const u8) []const u8 {
     if (std.mem.lastIndexOfScalar(u8, segment, '.')) |dot_idx| {
         var start = dot_idx + 1;
@@ -108,7 +101,6 @@ pub fn writeType(self: *Self, comptime T: type) !void {
                 const paren_idx = std.mem.indexOfScalar(u8, type_name, '(') orelse type_name.len;
                 const base = type_name[0..paren_idx];
 
-                // Fix: Use exact matching for must_unfold to prevent substring false positives
                 const should_unfold = self.config.unfold_all or blk: {
                     var it = std.mem.splitScalar(u8, self.config.must_unfold, ',');
                     while (it.next()) |name| {
@@ -118,13 +110,15 @@ pub fn writeType(self: *Self, comptime T: type) !void {
                 };
 
                 const is_anon = std.mem.indexOf(u8, base, "__") != null;
-                const is_tuple = switch (info) { .@"struct" => |s| s.is_tuple, else => false };
+                const is_tuple = switch (info) {
+                    .@"struct" => |s| s.is_tuple,
+                    else => false,
+                };
 
                 if (!is_anon and !is_tuple and !should_unfold) {
                     return self.writeCleanName(type_name);
                 }
 
-                // Fix: Prevent infinite recursion by respecting max_depth
                 if (self.level > self.config.max_depth) {
                     return self.writeCleanName(type_name);
                 }
@@ -150,7 +144,6 @@ pub fn writeType(self: *Self, comptime T: type) !void {
         .pointer => |ptr| try self.writePointer(ptr),
         .@"struct" => |s| try self.writeStruct(s),
         .@"fn" => |f| {
-            // Fix: Generic functions cannot be represented as type literals in Zig
             if (f.is_generic or f.return_type == null) {
                 try self.writeCleanName(type_name);
             } else {
@@ -303,7 +296,7 @@ fn writeFn(self: *Self, comptime f: std.builtin.Type.Fn) !void {
         try self.writer.writeAll(") ");
     }
 
-    // Generic return types are caught in `writeType`, so `rt` should be valid here.
+    // We catch generic return types in `writeType`, so `rt` should be valid here.
     if (f.return_type) |rt| {
         try self.writeType(rt);
     } else {
@@ -325,10 +318,10 @@ fn writeErrorSet(self: *Self, comptime error_set: std.builtin.Type.ErrorSet) !vo
 }
 
 fn writeEnum(self: *Self, comptime e: std.builtin.Type.Enum) !void {
-    // Fix: Prevent panic on `log2_int_ceil` when enum has 0 fields
     const default_bits: usize = if (e.mode == .exhaustive and e.field_names.len > 0)
         std.math.log2_int_ceil(usize, e.field_names.len)
-    else 0;
+    else
+        0;
 
     if (e.mode == .exhaustive and default_bits == @bitSizeOf(e.tag_type)) {
         try self.writeBlockOpen("enum");
@@ -379,8 +372,8 @@ fn writeUnion(self: *Self, comptime u: std.builtin.Type.Union) !void {
 }
 
 pub fn writeValue(self: *Self, comptime T: type, comptime val: T) !void {
-    // Note: Zig provides no native way to detect if a comptime value is `undefined`.
-    // If a default value is literally `undefined`, evaluating it may trigger a compile error.
+    // Zig has no native way to spot a comptime `undefined`. Evaluating a
+    // default value that is literally `undefined` can trigger a compile error.
     if (T == type) {
         try self.writeType(val);
         return;
@@ -392,7 +385,6 @@ pub fn writeValue(self: *Self, comptime T: type, comptime val: T) !void {
         .@"enum", .enum_literal => try self.writer.print(".{s}", .{@tagName(val)}),
         .error_set => try self.writer.print("error.{s}", .{@errorName(val)}),
         .error_union => {
-            // Fix: Missing error_union formatting
             if (val) |payload| {
                 try self.writeValue(@TypeOf(payload), payload);
             } else |err| {
@@ -460,7 +452,6 @@ pub fn writeValue(self: *Self, comptime T: type, comptime val: T) !void {
             try self.writer.writeAll(" }");
         },
         .vector => |v| {
-            // Fix: Missing vector formatting
             self.level += 1;
             defer self.level -= 1;
             try self.writer.writeAll(".{ ");
@@ -473,7 +464,6 @@ pub fn writeValue(self: *Self, comptime T: type, comptime val: T) !void {
         .pointer => |p| {
             if (p.size == .slice) {
                 if (p.child == u8 and p.attrs.@"const") {
-                    // Fix: Properly escape string literals
                     try self.writer.writeByte('"');
                     for (val) |c| {
                         switch (c) {
@@ -493,7 +483,6 @@ pub fn writeValue(self: *Self, comptime T: type, comptime val: T) !void {
                     }
                     try self.writer.writeByte('"');
                 } else {
-                    // Fix: Correctly emit array literals for non-u8 slices
                     self.level += 1;
                     defer self.level -= 1;
                     try self.writer.writeAll("&.{ ");
@@ -521,11 +510,9 @@ pub fn writeValue(self: *Self, comptime T: type, comptime val: T) !void {
             }
         },
         .@"fn" => {
-            // Fix: Function values cannot be resolved to names
             try self.writer.writeAll("<function>");
         },
         .@"union" => |u| {
-            // Fix: Missing union formatting
             self.level += 1;
             defer self.level -= 1;
             try self.writer.writeAll(".{ ");
@@ -539,7 +526,7 @@ pub fn writeValue(self: *Self, comptime T: type, comptime val: T) !void {
                     }
                 }
             } else {
-                // Untagged unions cannot be safely inspected at comptime to find the active field
+                // Untagged unions cannot be safely inspected at comptime to find the active field.
                 try self.writer.writeAll("<untagged union value>");
             }
             try self.writer.writeAll(" }");

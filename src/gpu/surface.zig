@@ -38,7 +38,6 @@ pub fn createSurfaceFromGlfw(instance: z.handles.Instance, window: ?*anyopaque) 
                 extern "c" fn glfwGetX11Window(window: ?*anyopaque) ?*anyopaque;
             };
 
-            // 1. Wayland
             const wl_dpy = linux_glfw.glfwGetWaylandDisplay();
             if (wl_dpy != null) {
                 const wl_sfc = linux_glfw.glfwGetWaylandWindow(window);
@@ -57,7 +56,6 @@ pub fn createSurfaceFromGlfw(instance: z.handles.Instance, window: ?*anyopaque) 
                 }
             }
 
-            // 2. X11/Xlib
             if (linux_glfw.glfwGetX11Display()) |x11_dpy| {
                 const x11_win = linux_glfw.glfwGetX11Window(window) orelse return error.NoX11Window;
                 std.log.info("[surface.zig] Attempting X11/Xlib surface initialization.", .{});
@@ -85,11 +83,9 @@ pub fn createSurfaceFromGlfw(instance: z.handles.Instance, window: ?*anyopaque) 
 
             const ns_window = cocoa.glfwGetCocoaWindow(window) orelse return error.NoCocoaWindow;
 
-            // Get contentView
             const sel_contentView = cocoa.sel_registerName("contentView");
             const content_view = cocoa.objc_msgSend(ns_window, sel_contentView);
 
-            // Create CAMetalLayer
             const metal_layer_class = cocoa.objc_getClass("CAMetalLayer") orelse return error.NoMetalLayerClass;
             const sel_alloc = cocoa.sel_registerName("alloc");
             const sel_init = cocoa.sel_registerName("init");
@@ -98,7 +94,6 @@ pub fn createSurfaceFromGlfw(instance: z.handles.Instance, window: ?*anyopaque) 
                 sel_init,
             );
 
-            // Set layer on content view
             const sel_setLayer = cocoa.sel_registerName("setLayer:");
             _ = cocoa.objc_msgSend(content_view, sel_setLayer, layer);
 

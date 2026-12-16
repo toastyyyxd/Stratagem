@@ -1,47 +1,84 @@
-// fyi this is a culmination of many sleepless caffineated nights larping
-// most likely makes performance worse with all the extra bs
-// don't slime me pls i dont know what im doing
-
 const std = @import("std");
-const VPA = @import("../mem/VirtualPageAllocator.zig");
-const InplaceBufferAllocator = @import("../mem/InplaceBufferAllocator.zig");
-const Conduit = @import("../mem/Conduit.zig").Conduit;
-const View = @import("../mem/Conduit.zig").View;
+const builtin = @import("builtin");
 const PaddedAtomic = @import("../mem/PaddedAtomic.zig").PaddedAtomic;
-const cacheInvalidationSize = @import("../mem/PaddedAtomic.zig").cacheInvalidationSize;
-const Topology = @import("./pin_thread.zig").Topology;
-const PhysThreadId = @import("./pin_thread.zig").PhysThreadId;
-const PinKey = @import("./pin_thread.zig").PinKey;
-const simd = @import("../utils/simd.zig");
+const cpu = @import("../utils/cpu.zig");
+const conduit = @import("conduit");
+const io_request = @import("../io/request.zig");
+const io_driver = @import("../io/driver.zig");
+const io_sidecar = @import("../io/sidecar.zig");
+const io_buffer_pool = @import("../io/buffer_pool.zig");
+const io_recv = @import("../io/recv_subscription.zig");
+const io_accept = @import("../io/accept_subscription.zig");
+const io_send = @import("../io/send.zig");
+const RecvSubscription = io_recv.RecvSubscription;
+const RecvEvent = io_recv.RecvEvent;
+const AcceptSubscription = io_accept.AcceptSubscription;
+const AcceptEvent = io_accept.AcceptEvent;
+const SendOperation = io_send.SendOperation;
+const SendEvent = io_send.SendEvent;
 
+const View = conduit.View;
 const ThreadPool = @This();
-
-// @@@ workload/job and queue @@@
 
 pub const Workload = bitpack struct(u128) {
     ctx_ptr: usize,
     fn_ptr: usize,
+
+    pub fn init(ctx: *anyopaque, function: WorkFn) Workload {
+        return .{
+            .ctx_ptr = @intFromPtr(ctx),
+            .fn_ptr = @intFromPtr(function),
+        };
+    }
 };
+
 pub const WorkFn = *const fn (*anyopaque, *Thread) void;
 
 pub const Jobs = struct {
     workload: []Workload,
+    /// Must match `workload.len`.
     load: []u16,
 };
 
-pub const QueueExternalImmutableJobs = struct {
+/// A small control command run on a worker's own loop. The controller uses
+/// these to coordinate subscription migration without touching another
+/// worker's ring.
+const ThreadCommand = struct {
+    next: ?*ThreadCommand = null,
+    ctx: ?*anyopaque = null,
+    func: *const fn (pool: *ThreadPool, thread: *Thread, ctx: ?*anyopaque) void,
+};
+
+/// Context for a target-arm command. The source index lets a busy handle send
+/// its subscription back for a later migration attempt.
+const ArmRecvContext = struct {
+    sub: *RecvSubscription,
+    source_index: u16,
+};
+
+const ArmAcceptContext = struct {
+    sub: *AcceptSubscription,
+    source_index: u16,
+};
+
+/// Test-only hook for the busy-handle handback on backends without completion
+/// ports. Windows IOCP exercises the real CompletionPortBusy path.
+const test_hooks = if (builtin.is_test) struct {
+    var arm_recv_busy: std.atomic.Value(bool) = .init(false);
+    var arm_accept_busy: std.atomic.Value(bool) = .init(false);
+} else struct {};
+
+const QueueExternalImmutableJobs = struct {
     workload: []const Workload,
     load: []const u16,
 };
-
-pub const QueueInternalJobs = struct {
+const QueueInternalJobs = struct {
     workload: View(Workload),
     load: View(u16),
 };
-
-pub const Queue = Conduit(.{
+const Queue = conduit.Conduit(.{
     .structure = .soa,
-    .concurrency = .mpmc,
+    .concurrency = .mpsc,
     .ordering = .fifo,
     .cross_cluster = true,
     .ExternalMutable = Jobs,
@@ -49,936 +86,3263 @@ pub const Queue = Conduit(.{
     .Internal = QueueInternalJobs,
 });
 
-// @@@ layout const and limit @@@
-
-const MAX_THREADS = std.math.maxInt(u16);
-const VOLATILE_STRIDE = cacheInvalidationSize(true);
-
-// @@@ id is topology but less crap @@@
-
-pub const ThreadId = bitpack struct(u64) {
-    vnuma: u16,
-    complex: u16,
-    thread: u16,
-    /// SMT sibling's thread index within the same complex.
-    twin: u16,
+pub const Mode = enum {
+    performance_first,
+    efficiency_first,
 };
 
-// @@@ config @@@
+pub const SmtPacking = enum {
+    interlaced,
+    primaries_first,
+};
 
-pub const Config = struct {
+pub const Options = struct {
+    stack_size: usize = std.Thread.SpawnConfig.default_stack_size,
+    /// Must be a power of two.
     queue_capacity: u64,
-    stack_size: usize,
-    batch_size: u64,
-    max_thread_count: u16 = MAX_THREADS,
-    steal_threshold_complex: u16 = 1,
-    steal_threshold_vnuma: u16 = 1,
-    spin_iterations: usize = 64,
-    spin_idle_threshold: usize = 16,
-    yield_idle_threshold: usize = 128,
+    /// Clamped to the discovered topology.
+    max_threads: u16,
+    /// Clamped to `max_threads`.
+    init_threads: u16,
+    /// Buffer tiers for the backend's pbuf ring pool. Null uses
+    /// `io_buffer_pool.default_configs`. The slice is only read during
+    /// `ThreadPool.init`, and the pool copies the tiers into its own slabs.
+    buffer_tiers: ?[]const io_buffer_pool.TierConfig = null,
+    mode: Mode = .performance_first,
+    smt_packing: SmtPacking = .interlaced,
+    batch_size: u64 = 64,
+    /// Soft load budget per worker, normalized by capacity. The pool treats 255
+    /// as about 1 ms. An oversized job still gets admitted to an idle worker.
+    max_load_per_thread: u32 = 510,
+    smt_headroom_percent: u8 = 25,
+    spin_limit: u32 = 64,
+    ema_shift: u3 = 3,
+    shrink_after_ns: u64 = 4 * std.time.ns_per_ms,
+    shrink_cooldown_ns: u64 = 2 * std.time.ns_per_ms,
+    monitor_interval_ns: u64 = 500 * std.time.ns_per_us,
+    ema_half_life_ns: u64 = 4 * std.time.ns_per_ms,
 
-    pub fn validate(config: *const Config) void {
-        std.debug.assert(config.queue_capacity > 0);
-        std.debug.assert(std.math.isPowerOfTwo(config.queue_capacity));
-        std.debug.assert(std.mem.isAligned(config.stack_size, std.heap.pageSize()));
-        std.debug.assert(config.max_thread_count > 0);
-        std.debug.assert(config.steal_threshold_complex > 0);
-        std.debug.assert(config.steal_threshold_vnuma > 0);
+    pub fn validate(self: *const Options) void {
+        std.debug.assert(self.stack_size >= std.heap.pageSize());
+        std.debug.assert(std.mem.isAligned(self.stack_size, std.heap.pageSize()));
+        std.debug.assert(self.queue_capacity > 0);
+        std.debug.assert(std.math.isPowerOfTwo(self.queue_capacity));
+        std.debug.assert(self.max_threads > 0 and self.max_threads <= 0xFFFE);
+        std.debug.assert(self.init_threads > 0 and self.init_threads <= self.max_threads);
+        std.debug.assert(self.batch_size > 0 and self.batch_size <= self.queue_capacity);
+        std.debug.assert(self.max_load_per_thread > 0);
+        std.debug.assert(self.smt_headroom_percent <= 100);
+        std.debug.assert(self.shrink_after_ns > 0);
+        std.debug.assert(self.shrink_cooldown_ns > 0);
+        std.debug.assert(self.monitor_interval_ns > 0);
+        std.debug.assert(self.ema_half_life_ns > 0);
+        if (self.buffer_tiers) |tiers| {
+            std.debug.assert(tiers.len > 0 and tiers.len <= io_buffer_pool.max_tiers);
+            for (tiers) |tier| tier.validate();
+        }
     }
 };
 
-// @@@ thread and main work @@@
+pub const Load = bitpack struct(u64) {
+    immediate: u32,
+    unorm_ema: u32,
+};
+
+const io_completion_load: u32 = 1;
+
 pub const Thread = struct {
-    const Self = @This();
-    const SleepFutex = enum (u32) {
-        sleep,
-        wake,
-    };
+    internal: ?std.Thread,
+    pool: *ThreadPool,
+    index: u16,
+    cluster: u16,
+    inv_capacity: u32,
+    headroom_capacity: u16,
+    /// This worker's io backend. Created and destroyed on the worker thread.
+    driver: io_driver.Driver = .{},
+    commands: std.atomic.Value(?*ThreadCommand) = .init(null),
+    driver_ready: std.atomic.Value(bool) = .init(false),
+    startup_done: std.atomic.Value(bool) = .init(false),
+    startup_error: ?anyerror = null,
+    load: PaddedAtomic(Load, true),
+    last_activity_ns: PaddedAtomic(u64, true),
 
-    active: PaddedAtomic(bool, false),
-    sleep_futex: PaddedAtomic(SleepFutex, false),
-
-    id: ThreadId,
-    pin_id: PinKey,
-    capacity: u16,
-
-    parent: *ThreadPool,
-    fba: InplaceBufferAllocator,
-
-    load: PaddedAtomic(i32, true),
-
-    internal: std.Thread,
-
-    fn offsetQueue() usize {
-        var offset: usize = @sizeOf(Self);
-        offset = std.mem.alignForward(usize, offset, Queue.alignOf());
-        return offset;
+    pub fn alignOf() usize {
+        return @max(Queue.alignOf(), @alignOf(Thread));
     }
 
-    fn sizeOf(queue_capacity: u64) usize {
-        return offsetQueue() + Queue.sizeOf(queue_capacity);
+    fn queueOffset() usize {
+        return std.mem.alignForward(usize, @sizeOf(Thread), Queue.alignOf());
     }
 
-    fn alignOf() usize {
-        return comptime @max(@alignOf(Self), Queue.alignOf());
+    pub fn sizeOf(queue_capacity: u64) usize {
+        const end = queueOffset() + Queue.sizeOf(queue_capacity);
+        return std.mem.alignForward(usize, end, Thread.alignOf());
     }
 
-    fn pageAlignedStride(queue_capacity: u64) usize {
-        return std.mem.alignForward(usize, sizeOf(queue_capacity), std.heap.pageSize());
+    fn getQueue(self: *Thread) *Queue {
+        return @ptrFromInt(@intFromPtr(self) + queueOffset());
     }
 
-    pub fn getQueue(self: *Self) *Queue {
-        return @ptrFromInt(@intFromPtr(self) + offsetQueue());
+    pub fn queuedJobs(self: *Thread) u64 {
+        return self.getQueue().estimateCountHigher();
     }
 
-    pub fn main(self: *Self) void {
-        var idle_for: usize = 0;
-        while (!self.parent.stopping.value.load(.acquire)) {
-            const consumed = self.getQueue().computePrioritySome(self.parent.batch_size, self, void, work);
+    pub fn loadSnapshot(self: *const Thread) Load {
+        return self.load.value.load(.acquire);
+    }
+
+    fn run(self: *Thread) void {
+        tls_worker = self;
+        defer tls_worker = null;
+
+        const physical = self.pool.topology.threads[self.index];
+        self.pool.topology.pin(physical) catch |err| {
+            // pinning is best-effort
+            std.log.warn("could not pin pool thread {d}: {t}", .{ self.index, err });
+        };
+
+        // We create the backend on the worker thread because DEFER_TASKRUN
+        // requires the first wait to come from the thread that created the
+        // ring.
+        self.driver.init(.{
+            .dispatch = .{
+                .ctx = self,
+                .func = dispatchCompletion,
+                .recv = dispatchRecvEvent,
+                .accept = dispatchAcceptEvent,
+                .send = dispatchSendEvent,
+            },
+            .sidecar = self.pool.sidecar,
+        }) catch |err| {
+            self.startup_error = err;
+            self.startup_done.store(true, .release);
+            return;
+        };
+        self.driver_ready.store(true, .release);
+        self.startup_done.store(true, .release);
+
+        defer {
+            self.driver_ready.store(false, .release);
+            // We cancel outstanding ops first, then drain their completions.
+            // Readiness and IOCP backends complete synchronous cancellations
+            // into the ready queue without keeping inflight work, so one
+            // non-blocking wait dispatches them before the loop checks
+            // inflight count.
+            self.driver.cancelAll();
+            _ = self.driver.wait(0);
+            var drain_rounds: u32 = 0;
+            while (self.driver.inflight() != 0) {
+                _ = self.driver.wait(10 * std.time.ns_per_ms);
+                drain_rounds += 1;
+                if (drain_rounds > 1000) {
+                    std.log.err("pool thread {d}: io drain stuck with {d} ops", .{ self.index, self.driver.inflight() });
+                    break;
+                }
+            }
+            self.driver.deinit();
+        }
+
+        var mark_idle = false;
+        while (!self.pool.stopping.load(.acquire)) {
+            self.runCommands();
+            const consumed = self.getQueue().computeSome(
+                self.pool.options.batch_size,
+                self,
+                void,
+                consume,
+            );
             if (consumed != 0) {
-                idle_for = 0;
+                mark_idle = true;
                 continue;
             }
-            idle_for +|= 1;
-            if (idle_for < self.parent.spin_idle_threshold) {
-                inline for (0..self.parent.spin_iterations) |_| {
-                    std.atomic.spinLoopHint();
-                }
-            } else if (idle_for < self.parent.yield_idle_threshold) {
-                std.Thread.yield() catch {};
-            } else _ = self.sleepWake();
-        }
-    }
-
-    fn sleepWake(self: *Self) enum { never_slept, slept } {
-        self.sleep_futex.value.store(.sleep, .acq_rel);
-        self.parent.bitset.writeBitAt(.sleep, self.id, true, 1, 1);
-        if (self.getQueue().estimateCountHigher() != 0 or self.load.value.load(.acquire) != 0) { // both, because the estimate is monotonic, while getting load ensures some sync
-            self.parent.bitset.writeBitAt(.sleep, self.id, false, 1, 1);
-            return .never_slept;
-        }
-        // nobody should steal from us. it will be set accordingly during fn main, so no reset at end.
-        self.parent.bitset.writeBitAt(.steal, self.id, false, self.parent.steal_threshold_complex, self.parent.steal_threshold_vnuma);
-        while (self.sleep_futex.value.load(.acquire) == .sleep) {
-            self.parent.io.futexWaitUncancelable(SleepFutex, &self.sleep_futex.value.raw, .sleep);
-        }
-        self.parent.bitset.writeBitAt(.sleep, self.id, false, 1, 1);
-        // sleep futex value should now be .wake anyway
-        return .slept;
-    }
-
-    pub fn submitSome(self: *Self, jobs: Jobs) Jobs {
-        std.debug.assert(jobs.workload.len == jobs.load.len);
-        var remaining = self.submitLocal(jobs);
-        remaining = self.parent.submitFrom(self, jobs);
-        return remaining;
-    }
-
-    pub fn submitSomeLocal(self: *Self, jobs: Jobs) Jobs {
-        std.debug.assert(jobs.workload.len == jobs.load.len);
-        const consumed = self.getQueue().pushPrioritySome(jobs);
-        self.submitLoadCounter(jobs.load[0..consumed]);
-        return .{
-            .load = jobs.load[consumed..],
-            .workload = jobs.workload[consumed..],
-        };
-    }
-    pub fn submitAllLocal(self: *Self, jobs: Jobs) bool {
-        std.debug.assert(jobs.workload.len == jobs.load.len);
-        const res = self.getQueue().pushPriority(jobs);
-        if (res) {
-            @branchHint(.likely);
-            self.submitLoadCounter(jobs.load);
-        }
-        return res;
-    }
-    fn submitLoadCounter(self: *Self, loads: []u16) void {
-        const load = simd.reduce(u16, .Add, loads);
-        self.load.value.fetchAdd(@intCast(load), .acq_rel);
-    }
-
-    fn work(self: *Self, internal: QueueInternalJobs) void {
-        // subtract load
-        var d_load = simd.reduce(u16, .Add, internal.load.first);
-        d_load += simd.reduce(u16, .Add, internal.load.second);
-        self.load.value.fetchSub(@intCast(d_load), .acq_rel);
-        // work
-        inline for ([2]@TypeOf(internal.workload.first){internal.workload.first, internal.workload.second}) |l| {
-            for (l) |w| {
-                const func: WorkFn = @ptrFromInt(w.fn_ptr);
-                const ctx: *anyopaque = @ptrFromInt(w.ctx_ptr);
-                func(ctx, self);
+            if (mark_idle) {
+                self.last_activity_ns.value.store(nowNs(self.pool.io), .release);
+                mark_idle = false;
             }
+
+            // We block in a single wait. Job wakeups and io completions both
+            // arrive through it. Inactive workers still wait here because they
+            // only receive io completions for ops submitted while they were
+            // active.
+            if (self.index == 0 and self.pool.shrinkMonitorActive()) self.pool.maybeShrink();
+            const monitor = self.index == 0 and self.pool.shrinkMonitorActive();
+            const timeout: ?u64 = if (monitor) self.pool.options.monitor_interval_ns else null;
+            if (self.driver.wait(timeout) != 0) {
+                self.last_activity_ns.value.store(nowNs(self.pool.io), .release);
+            }
+            self.runCommands();
+            if (monitor) self.pool.maybeShrink();
         }
+    }
+
+    fn runCommands(self: *Thread) void {
+        var maybe = self.commands.swap(null, .acq_rel);
+        var ordered: ?*ThreadCommand = null;
+        while (maybe) |cmd| {
+            const next = cmd.next;
+            cmd.next = ordered;
+            ordered = cmd;
+            maybe = next;
+        }
+        while (ordered) |cmd| {
+            const next = cmd.next;
+            cmd.next = null;
+            cmd.func(self.pool, self, cmd.ctx);
+            std.heap.page_allocator.destroy(cmd);
+            ordered = next;
+        }
+    }
+
+    fn consume(self: *Thread, internal: QueueInternalJobs) void {
+        const total = effectiveLoad(loadOfViews(internal.load), self.inv_capacity);
+        runView(self, internal.workload.first);
+        runView(self, internal.workload.second);
+        self.pool.completeLoad(self, total);
+    }
+
+    fn runView(self: *Thread, workloads: []const Workload) void {
+        for (workloads) |job| {
+            const function: WorkFn = @ptrFromInt(job.fn_ptr);
+            const ctx: *anyopaque = @ptrFromInt(job.ctx_ptr);
+            function(ctx, self);
+        }
+    }
+
+    /// Handle an io completion on the worker that owns the backend. Active
+    /// workers run the continuation inline and pay for it in load. Inactive
+    /// workers only hand the continuation back to the pool, so state-machine
+    /// code never runs outside the active set.
+    fn onIoCompletion(self: *Thread, req: *io_request.Request) void {
+        const active = self.index < self.pool.active.value.load(.acquire).limit;
+        if (active or self.pool.stopping.load(.acquire)) {
+            addLoad(&self.load, io_completion_load);
+            req.continuation.call(req, self.ioContext());
+            self.pool.completeLoad(self, io_completion_load);
+            self.last_activity_ns.value.store(nowNs(self.pool.io), .release);
+            return;
+        }
+
+        var workloads = [1]Workload{Workload.init(req, runIoContinuation)};
+        var loads = [1]u16{io_completion_load};
+        const jobs: Jobs = .{ .workload = &workloads, .load = &loads };
+        // Handoff has to reach a queue owned by an active worker. We retry when
+        // the active queues are full instead of running the continuation here.
+        while (true) {
+            if (self.pool.stopping.load(.acquire)) {
+                addLoad(&self.load, io_completion_load);
+                req.continuation.call(req, self.ioContext());
+                self.pool.completeLoad(self, io_completion_load);
+                return;
+            }
+            if (self.pool.submitHandoff(jobs) != 0) return;
+            std.Thread.yield() catch {};
+        }
+    }
+
+    /// Deliver a standing receive event on the owner worker. A subscription
+    /// stays on an active worker: migration drains it on the source and re-arms
+    /// it on another active worker before the source can sleep.
+    fn onRecvEvent(self: *Thread, sub: *RecvSubscription, event: RecvEvent) void {
+        switch (event) {
+            .terminal => |terminal| {
+                if (self.handleStandingTerminal(sub, terminal, postArmRecvCommand)) return;
+            },
+            .data => {},
+        }
+        self.deliverStandingEvent(sub, event);
+    }
+
+    fn onAcceptEvent(self: *Thread, sub: *AcceptSubscription, event: AcceptEvent) void {
+        switch (event) {
+            .terminal => |terminal| {
+                if (self.handleStandingTerminal(sub, terminal, postArmAcceptCommand)) return;
+            },
+            .accepted => {},
+        }
+        self.deliverStandingEvent(sub, event);
+    }
+
+    fn deliverStandingEvent(self: *Thread, sub: anytype, event: anytype) void {
+        addLoad(&self.load, io_completion_load);
+        sub.deliver(event, self.ioContext());
+        self.pool.completeLoad(self, io_completion_load);
+        self.last_activity_ns.value.store(nowNs(self.pool.io), .release);
+    }
+
+    /// Common terminal handling for a standing subscription. Returns true when
+    /// the event belongs to a migration drain that will re-arm on the target,
+    /// because the target arm command delivers that terminal. `migrate_to`
+    /// stays set until the target publishes the new owner and clears it. A
+    /// cancel before that sets the flag the source terminal or target arm
+    /// checks, and a cancel after that follows the new owner.
+    fn handleStandingTerminal(
+        self: *Thread,
+        sub: anytype,
+        terminal: anytype,
+        comptime post_arm: fn (*Thread, io_request.IoContext, @TypeOf(sub)) void,
+    ) bool {
+        sub.lock();
+        const target_io = sub.migrate_to;
+        if (target_io) |target| {
+            const canceled = switch (terminal) {
+                .err => |err| err == error.Canceled,
+                .ok => false,
+            };
+            // During teardown, we deliver the terminal on the source instead of
+            // handing a re-arm command to a worker that may already be exiting.
+            if (canceled and
+                !sub.cancel_requested.load(.acquire) and
+                !self.pool.stopping.load(.acquire))
+            {
+                sub.unlock();
+                post_arm(self, target, sub);
+                return true;
+            }
+            sub.migrate_to = null;
+        }
+        sub.unlock();
+        if (target_io != null) _ = self.pool.migrations_pending.fetchSub(1, .acq_rel);
+        return false;
+    }
+
+    fn postArmRecvCommand(self: *Thread, target_io: io_request.IoContext, sub: *RecvSubscription) void {
+        const arm = std.heap.page_allocator.create(ArmRecvContext) catch {
+            self.failArmRecv(sub);
+            return;
+        };
+        arm.* = .{ .sub = sub, .source_index = self.index };
+        const command = std.heap.page_allocator.create(ThreadCommand) catch {
+            std.heap.page_allocator.destroy(arm);
+            self.failArmRecv(sub);
+            return;
+        };
+        command.* = .{ .func = runArmRecvCommand, .ctx = arm };
+        self.pool.postCommand(target_io.worker_id, command);
+    }
+
+    fn failArmRecv(self: *Thread, sub: *RecvSubscription) void {
+        sub.lock();
+        sub.migrate_to = null;
+        sub.unlock();
+        _ = self.pool.migrations_pending.fetchSub(1, .acq_rel);
+        sub.deliver(.{ .terminal = .{ .err = error.OutOfMemory } }, self.ioContext());
+    }
+
+    fn postArmAcceptCommand(self: *Thread, target_io: io_request.IoContext, sub: *AcceptSubscription) void {
+        const arm = std.heap.page_allocator.create(ArmAcceptContext) catch {
+            self.failArmAccept(sub);
+            return;
+        };
+        arm.* = .{ .sub = sub, .source_index = self.index };
+        const command = std.heap.page_allocator.create(ThreadCommand) catch {
+            std.heap.page_allocator.destroy(arm);
+            self.failArmAccept(sub);
+            return;
+        };
+        command.* = .{ .func = runArmAcceptCommand, .ctx = arm };
+        self.pool.postCommand(target_io.worker_id, command);
+    }
+
+    fn failArmAccept(self: *Thread, sub: *AcceptSubscription) void {
+        sub.lock();
+        sub.migrate_to = null;
+        sub.unlock();
+        _ = self.pool.migrations_pending.fetchSub(1, .acq_rel);
+        sub.deliver(.{ .terminal = .{ .err = error.OutOfMemory } }, self.ioContext());
+    }
+
+    fn onSendEvent(self: *Thread, op: *SendOperation, event: SendEvent) void {
+        addLoad(&self.load, io_completion_load);
+        op.deliver(event, self.ioContext());
+        self.pool.completeLoad(self, io_completion_load);
+        self.last_activity_ns.value.store(nowNs(self.pool.io), .release);
+    }
+
+    pub fn ioDriver(self: *Thread) *io_driver.Driver {
+        return &self.driver;
+    }
+
+    /// This worker's explicit io context. Jobs and continuations pass it to
+    /// forms that must run on the caller's ring.
+    pub fn ioContext(self: *Thread) io_request.IoContext {
+        return io_driver.context(&self.driver, self, self.index);
+    }
+
+    pub fn bufferPool(self: *Thread) ?*io_buffer_pool.Pool {
+        return self.pool.buffers;
+    }
+
+    /// The worker executing the current job, if any. Io continuations use this
+    /// to reach the driver of whatever thread they resumed on.
+    pub fn current() ?*Thread {
+        return tls_worker;
+    }
+
+    fn wake(self: *Thread) void {
+        if (!self.driver_ready.load(.acquire)) return;
+        self.driver.wake();
     }
 };
 
-// @@@ bitset hierarchy @@@
+fn dispatchCompletion(raw: ?*anyopaque, req: *io_request.Request) void {
+    const thread: *Thread = @ptrCast(@alignCast(raw.?));
+    thread.onIoCompletion(req);
+}
 
-pub const BitsetHierarchy = struct {
-    const Self = @This();
+fn dispatchRecvEvent(raw: ?*anyopaque, sub: *RecvSubscription, event: RecvEvent) void {
+    const thread: *Thread = @ptrCast(@alignCast(raw.?));
+    thread.onRecvEvent(sub, event);
+}
 
-    pub const Tier = enum { system, vnuma, complex };
-    pub const TargetSet = enum { sleep, steal };
+fn dispatchAcceptEvent(raw: ?*anyopaque, sub: *AcceptSubscription, event: AcceptEvent) void {
+    const thread: *Thread = @ptrCast(@alignCast(raw.?));
+    thread.onAcceptEvent(sub, event);
+}
 
-    volatile_addr: [TargetSet][Tier]usize,
-    volatile_stride: [Tier]u16,
+fn dispatchSendEvent(raw: ?*anyopaque, op: *SendOperation, event: SendEvent) void {
+    const thread: *Thread = @ptrCast(@alignCast(raw.?));
+    thread.onSendEvent(op, event);
+}
 
-    exists_addr: [Tier]usize,
-    exists_stride: [Tier]u16,
-
-    pe_addr: usize,
-
-    vnuma_count: u16,
-    max_complexes_per_vnuma: u16,
-    max_threads_per_complex: u16,
-
-    pub fn words(items: u16) u16 {
-        return @intCast(@max(1, (@as(usize, items) + 63) / 64));
+/// Runs on the retiring source worker. Choose another active worker as the
+/// migration target, cancel its armed subscriptions, and mark them for
+/// re-arming there. The pool reserved one migration count, and each
+/// subscription that starts draining adds one more.
+fn runMigrateCommand(pool: *ThreadPool, source: *Thread, ctx: ?*anyopaque) void {
+    _ = ctx;
+    if (!io_driver.capabilities().subscription_migration) {
+        _ = pool.migrations_pending.fetchSub(1, .acq_rel);
+        return;
     }
+    const target_index = pool.selectMigrationTarget(source.index) orelse {
+        _ = pool.migrations_pending.fetchSub(1, .acq_rel);
+        return;
+    };
+    const target_io = pool.getThread(target_index).ioContext();
+    const moved_recv = source.driver.migrateRecv(source.ioContext(), target_io) catch 0;
+    const moved_accept = source.driver.migrateAccept(source.ioContext(), target_io) catch 0;
+    const moved = moved_recv + moved_accept;
+    if (moved == 0) {
+        _ = pool.migrations_pending.fetchSub(1, .acq_rel);
+    } else if (moved > 1) {
+        _ = pool.migrations_pending.fetchAdd(@intCast(moved - 1), .acq_rel);
+    }
+}
 
-    fn tierOffset(comptime tier: Tier, vnuma: u16, complex: u16, stride: usize, complexes_per_vnuma: u16) usize {
-        const vu = @as(usize, vnuma);
-        const cu = @as(usize, complex);
-        const cpu = @as(usize, complexes_per_vnuma);
-        return switch (tier) {
-            .system => 0,
-            .vnuma => vu * stride,
-            .complex => (vu * cpu + cu) * stride,
+/// Runs on the target worker after the source's migration terminal. Arm the
+/// receive subscription on this worker's ring and release the migration
+/// reservation. If the handle still has another op outstanding, hand the
+/// subscription back to the source for a later migration attempt.
+fn runArmRecvCommand(pool: *ThreadPool, target: *Thread, ctx: ?*anyopaque) void {
+    const arm: *ArmRecvContext = @ptrCast(@alignCast(ctx.?));
+    defer std.heap.page_allocator.destroy(arm);
+    const sub = arm.sub;
+    const target_io = target.ioContext();
+    sub.lock();
+    if (sub.cancel_requested.load(.acquire)) {
+        sub.migrate_to = null;
+        sub.state = .done;
+        sub.owner = null;
+        sub.group = null;
+        sub.unlock();
+        _ = pool.migrations_pending.fetchSub(1, .acq_rel);
+        sub.deliver(.{ .terminal = .{ .err = error.Canceled } }, target_io);
+        return;
+    }
+    sub.state = .idle;
+    sub.group = null;
+    // We publish the new owner before arming. A cancel that sees it forwards
+    // to this worker, and the forwarded cancel is processed after the arm
+    // command.
+    sub.owner = target_io;
+    sub.migrate_to = null;
+    sub.unlock();
+    if (comptime builtin.is_test) {
+        if (test_hooks.arm_recv_busy.swap(false, .acq_rel)) {
+            handleRecvArmError(pool, target_io, arm, sub, error.CompletionPortBusy);
+            return;
+        }
+    }
+    io_driver.startRecv(target_io, sub) catch |err| {
+        handleRecvArmError(pool, target_io, arm, sub, @as(anyerror, err));
+        return;
+    };
+    _ = pool.migrations_pending.fetchSub(1, .acq_rel);
+}
+
+fn handleRecvArmError(
+    pool: *ThreadPool,
+    target_io: io_request.IoContext,
+    arm: *ArmRecvContext,
+    sub: *RecvSubscription,
+    err: anyerror,
+) void {
+    if (err == error.CompletionPortBusy) {
+        sub.lock();
+        if (sub.cancel_requested.load(.acquire)) {
+            sub.migrate_to = null;
+            sub.state = .done;
+            sub.owner = null;
+            sub.group = null;
+            sub.unlock();
+            _ = pool.migrations_pending.fetchSub(1, .acq_rel);
+            sub.deliver(.{ .terminal = .{ .err = error.Canceled } }, target_io);
+            return;
+        }
+        if (!pool.stopping.load(.acquire)) {
+            const source = pool.getThread(arm.source_index);
+            sub.state = .idle;
+            sub.owner = source.ioContext();
+            sub.group = null;
+            sub.migrate_to = null;
+            sub.unlock();
+            if (postRearmRecvCommand(pool, arm.source_index, sub)) return;
+        } else {
+            sub.unlock();
+        }
+    }
+    sub.lock();
+    sub.state = .done;
+    sub.owner = null;
+    sub.group = null;
+    sub.migrate_to = null;
+    sub.unlock();
+    _ = pool.migrations_pending.fetchSub(1, .acq_rel);
+    sub.deliver(.{ .terminal = .{ .err = err } }, target_io);
+}
+
+/// Runs on the target worker after the source's migration terminal. Arm the
+/// accept subscription on this worker's ring and release the migration
+/// reservation. A busy listener returns to the source like a busy receive.
+fn runArmAcceptCommand(pool: *ThreadPool, target: *Thread, ctx: ?*anyopaque) void {
+    const arm: *ArmAcceptContext = @ptrCast(@alignCast(ctx.?));
+    defer std.heap.page_allocator.destroy(arm);
+    const sub = arm.sub;
+    const target_io = target.ioContext();
+    sub.lock();
+    if (sub.cancel_requested.load(.acquire)) {
+        sub.migrate_to = null;
+        sub.state = .done;
+        sub.owner = null;
+        sub.unlock();
+        _ = pool.migrations_pending.fetchSub(1, .acq_rel);
+        sub.deliver(.{ .terminal = .{ .err = error.Canceled } }, target_io);
+        return;
+    }
+    sub.state = .idle;
+    // We publish the new owner before arming. A cancel that sees it forwards
+    // to this worker, and the forwarded cancel is processed after the arm
+    // command.
+    sub.owner = target_io;
+    sub.migrate_to = null;
+    sub.unlock();
+    if (comptime builtin.is_test) {
+        if (test_hooks.arm_accept_busy.swap(false, .acq_rel)) {
+            handleAcceptArmError(pool, target_io, arm, sub, error.CompletionPortBusy);
+            return;
+        }
+    }
+    io_driver.startAccept(target_io, sub) catch |err| {
+        handleAcceptArmError(pool, target_io, arm, sub, @as(anyerror, err));
+        return;
+    };
+    _ = pool.migrations_pending.fetchSub(1, .acq_rel);
+}
+
+fn handleAcceptArmError(
+    pool: *ThreadPool,
+    target_io: io_request.IoContext,
+    arm: *ArmAcceptContext,
+    sub: *AcceptSubscription,
+    err: anyerror,
+) void {
+    if (err == error.CompletionPortBusy) {
+        sub.lock();
+        if (sub.cancel_requested.load(.acquire)) {
+            sub.migrate_to = null;
+            sub.state = .done;
+            sub.owner = null;
+            sub.unlock();
+            _ = pool.migrations_pending.fetchSub(1, .acq_rel);
+            sub.deliver(.{ .terminal = .{ .err = error.Canceled } }, target_io);
+            return;
+        }
+        if (!pool.stopping.load(.acquire)) {
+            const source = pool.getThread(arm.source_index);
+            sub.state = .idle;
+            sub.owner = source.ioContext();
+            sub.migrate_to = null;
+            sub.unlock();
+            if (postRearmAcceptCommand(pool, arm.source_index, sub)) return;
+        } else {
+            sub.unlock();
+        }
+    }
+    sub.lock();
+    sub.state = .done;
+    sub.owner = null;
+    sub.migrate_to = null;
+    sub.unlock();
+    _ = pool.migrations_pending.fetchSub(1, .acq_rel);
+    sub.deliver(.{ .terminal = .{ .err = err } }, target_io);
+}
+
+fn postRearmRecvCommand(pool: *ThreadPool, source_index: u16, sub: *RecvSubscription) bool {
+    const command = std.heap.page_allocator.create(ThreadCommand) catch return false;
+    command.* = .{ .func = runRearmRecvCommand, .ctx = sub };
+    pool.postCommand(source_index, command);
+    return true;
+}
+
+fn postRearmAcceptCommand(pool: *ThreadPool, source_index: u16, sub: *AcceptSubscription) bool {
+    const command = std.heap.page_allocator.create(ThreadCommand) catch return false;
+    command.* = .{ .func = runRearmAcceptCommand, .ctx = sub };
+    pool.postCommand(source_index, command);
+    return true;
+}
+
+/// Runs on the source worker when the target arm found the handle busy. The
+/// subscription never armed on the target, so re-arm it here, and a later
+/// monitor pass tries the migration again.
+fn runRearmRecvCommand(pool: *ThreadPool, source: *Thread, ctx: ?*anyopaque) void {
+    const sub: *RecvSubscription = @ptrCast(@alignCast(ctx.?));
+    const source_io = source.ioContext();
+    sub.lock();
+    if (sub.cancel_requested.load(.acquire)) {
+        sub.migrate_to = null;
+        sub.state = .done;
+        sub.owner = null;
+        sub.group = null;
+        sub.unlock();
+        _ = pool.migrations_pending.fetchSub(1, .acq_rel);
+        sub.deliver(.{ .terminal = .{ .err = error.Canceled } }, source_io);
+        return;
+    }
+    sub.state = .idle;
+    sub.group = null;
+    sub.owner = source_io;
+    sub.migrate_to = null;
+    sub.unlock();
+    io_driver.startRecv(source_io, sub) catch |err| {
+        sub.lock();
+        sub.state = .done;
+        sub.owner = null;
+        sub.group = null;
+        sub.migrate_to = null;
+        sub.unlock();
+        _ = pool.migrations_pending.fetchSub(1, .acq_rel);
+        sub.deliver(.{ .terminal = .{ .err = err } }, source_io);
+        return;
+    };
+    _ = pool.migrations_pending.fetchSub(1, .acq_rel);
+}
+
+fn runRearmAcceptCommand(pool: *ThreadPool, source: *Thread, ctx: ?*anyopaque) void {
+    const sub: *AcceptSubscription = @ptrCast(@alignCast(ctx.?));
+    const source_io = source.ioContext();
+    sub.lock();
+    if (sub.cancel_requested.load(.acquire)) {
+        sub.migrate_to = null;
+        sub.state = .done;
+        sub.owner = null;
+        sub.unlock();
+        _ = pool.migrations_pending.fetchSub(1, .acq_rel);
+        sub.deliver(.{ .terminal = .{ .err = error.Canceled } }, source_io);
+        return;
+    }
+    sub.state = .idle;
+    sub.owner = source_io;
+    sub.migrate_to = null;
+    sub.unlock();
+    io_driver.startAccept(source_io, sub) catch |err| {
+        sub.lock();
+        sub.state = .done;
+        sub.owner = null;
+        sub.migrate_to = null;
+        sub.unlock();
+        _ = pool.migrations_pending.fetchSub(1, .acq_rel);
+        sub.deliver(.{ .terminal = .{ .err = err } }, source_io);
+        return;
+    };
+    _ = pool.migrations_pending.fetchSub(1, .acq_rel);
+}
+
+fn runIoContinuation(ctx: *anyopaque, thread: *Thread) void {
+    const req: *io_request.Request = @ptrCast(@alignCast(ctx));
+    req.continuation.call(req, thread.ioContext());
+}
+
+pub const AISF = bitpack struct(u64) {
+    submitter_active_limit: u16,
+    identity: u16,
+    spread: u16,
+    frustration: u16,
+
+    pub fn init(identity: u16, spread: u16) AISF {
+        return .{
+            .submitter_active_limit = 0,
+            .identity = identity,
+            .spread = @max(spread, 1),
+            .frustration = 0,
         };
     }
 
-    fn targetSlotPtr(self: *const Self, comptime tier: Tier, comptime target: TargetSet, vnuma: u16, complex: u16) *align(VOLATILE_STRIDE) u64 {
-        const base = self.volatile_addr[target][tier];
-        const off = tierOffset(tier, vnuma, complex, self.volatile_stride[tier], self.max_complexes_per_vnuma);
-        return @ptrFromInt(base + off);
+    fn atomic(self: *AISF) *std.atomic.Value(AISF) {
+        return @ptrCast(self);
     }
 
-    fn volatileWord(self: *const Self, comptime tier: Tier, comptime target: TargetSet, vnuma: u16, complex: u16, word_idx: usize) *u64 {
-        return &@as([*]u64, @ptrCast(self.targetSlotPtr(tier, target, vnuma, complex)))[word_idx];
+    fn atomicConst(self: *const AISF) *const std.atomic.Value(AISF) {
+        return @ptrCast(self);
     }
 
-    fn existsNodePtr(self: *const Self, comptime tier: Tier, vnuma: u16, complex: u16) [*]u8 {
-        const off = tierOffset(tier, vnuma, complex, self.exists_stride[tier], self.max_complexes_per_vnuma);
-        return @ptrFromInt(self.exists_addr[tier] + off);
+    pub fn snapshot(self: *const AISF) AISF {
+        return self.atomicConst().load(.acquire);
     }
 
-    fn existsSetBit(self: *Self, comptime tier: Tier, vnuma: u16, complex: u16, bit: u16) void {
-        const word = self.existsMutWord(tier, vnuma, complex, bit / 64);
-        word.* |= bitMask(bit);
+    pub fn set(self: *AISF, value: AISF) void {
+        self.atomic().store(value, .release);
+    }
+};
+
+const PhysIdentity = bitpack struct(u48) {
+    const NO_TWIN = 0xFFFF;
+    thread: u16,
+    cluster: u16,
+    _twin: u16 = NO_TWIN,
+
+    pub fn getTwin(self: PhysIdentity) ?u16 {
+        return if (self._twin != NO_TWIN) self._twin else null;
+    }
+};
+
+const Indirector = bitpack struct(u64) {
+    phys: PhysIdentity,
+    redirection: u16,
+
+    fn atomic(self: *Indirector) *std.atomic.Value(Indirector) {
+        return @ptrCast(self);
     }
 
-    fn pe(self: *const Self, vnuma: u16) *u8 {
-        return @ptrFromInt(self.pe_addr + @as(usize, vnuma));
+    fn snapshot(self: *const Indirector) Indirector {
+        return @as(*const std.atomic.Value(Indirector), @ptrCast(self)).load(.acquire);
     }
 
-    fn volatileMaxWords(self: *const Self, comptime tier: Tier) usize {
-        const counts = [_]u16{ self.vnuma_count, self.max_complexes_per_vnuma, self.max_threads_per_complex };
-        return words(counts[@intFromEnum(tier)]);
-    }
-
-    pub fn readBitsetSlice(
-        self: *const Self,
-        comptime tier: Tier,
-        comptime target: TargetSet,
-        vnuma: u16,
-        complex: u16,
-    ) []u64 {
-        const max_words = self.volatileMaxWords(tier);
-
-        const exists_ptr = self.existsNodePtr(tier, vnuma, complex);
-        const exists_words = @as([*]const u64, @ptrCast(@alignCast(exists_ptr)));
-
-        var active_words: usize = 0;
-        for (0..max_words) |w| {
-            if (exists_words[w] != 0) active_words = w + 1;
-        }
-
-        const target_ptr = self.targetSlotPtr(tier, target, vnuma, complex);
-        return @as([*]u64, @ptrCast(target_ptr))[0..active_words];
-    }
-
-    pub fn readBit(
-        self: *const Self,
-        comptime tier: Tier,
-        comptime target: TargetSet,
-        vnuma: u16,
-        complex: u16,
-        bit_index: u16,
-    ) bool {
-        const word_ptr = self.volatileWord(tier, target, vnuma, complex, bit_index / 64);
-        const val = @atomicLoad(u64, word_ptr, .acquire);
-        return (val & bitMask(bit_index)) != 0;
-    }
-
-    fn bitMask(x: u16) u64 {
-        return @as(u64, 1) << @as(u6, @intCast(x % 64));
-    }
-
-    fn shouldPropagateUp(prev: u64, mask: u64, threshold: u16) bool {
-        const prev_pop = @popCount(prev);
-        const new_pop = prev_pop + @intFromBool((prev & mask) == 0);
-        return prev_pop < threshold and new_pop >= threshold;
-    }
-
-    fn shouldPropagateDown(current: u64, exists: u64, threshold: u16) bool {
-        return @popCount(current & exists) < threshold;
-    }
-
-    fn existsWord(self: *const Self, comptime tier: Tier, vnuma: u16, complex: u16, word_idx: usize) u64 {
-        return @as(*const u64, @ptrCast(@alignCast(self.existsNodePtr(tier, vnuma, complex))))[word_idx];
-    }
-
-    fn existsMutWord(self: *Self, comptime tier: Tier, vnuma: u16, complex: u16, word_idx: usize) *u64 {
-        return &@as([*]u64, @ptrCast(@alignCast(self.existsNodePtr(tier, vnuma, complex))))[word_idx];
-    }
-
-    fn clearBitAndPropagate(
-        self: *Self,
-        comptime target: TargetSet,
-        comptime child_tier: Tier, child_vnuma: u16, child_complex: u16, child_word: usize, child_thresh: u16,
-        comptime parent_tier: Tier, parent_vnuma: u16, parent_complex: u16, parent_word: usize, parent_mask: u64,
-    ) bool {
-        const cw = self.volatileWord(child_tier, target, child_vnuma, child_complex, child_word);
-        const cur = @atomicLoad(u64, cw, .acquire);
-        const ex = self.existsWord(child_tier, child_vnuma, child_complex, child_word);
-        if (!shouldPropagateDown(cur, ex, child_thresh)) return false;
-
-        const pw = self.volatileWord(parent_tier, target, parent_vnuma, parent_complex, parent_word);
-        _ = @atomicRmw(u64, pw, .And, ~parent_mask, .acq_rel);
-
-        const cur2 = @atomicLoad(u64, cw, .acquire);
-        const ex2 = self.existsWord(child_tier, child_vnuma, child_complex, child_word);
-        if (!shouldPropagateDown(cur2, ex2, child_thresh)) {
-            _ = @atomicRmw(u64, pw, .Or, parent_mask, .acq_rel);
-            return false;
-        }
-        return true;
-    }
-
-    pub fn writeBitAt(self: *Self, comptime target: TargetSet, id: ThreadId, value: bool, thresh_complex: u16, thresh_vnuma: u16) void {
-        const t_mask = bitMask(id.thread);
-        const t_word = id.thread / 64;
-        const c_mask = bitMask(id.complex);
-        const c_word = id.complex / 64;
-        const v_mask = bitMask(id.vnuma);
-        const v_word = id.vnuma / 64;
-
-        if (value) {
-            const c_word_ptr = self.volatileWord(.complex, target, id.vnuma, id.complex, t_word);
-            const c_prev = @atomicRmw(u64, c_word_ptr, .Or, t_mask, .acq_rel);
-            if (!shouldPropagateUp(c_prev, t_mask, thresh_complex)) return;
-
-            const v_word_ptr = self.volatileWord(.vnuma, target, id.vnuma, 0, c_word);
-            const v_prev = @atomicRmw(u64, v_word_ptr, .Or, c_mask, .acq_rel);
-            if (!shouldPropagateUp(v_prev, c_mask, thresh_vnuma)) return;
-
-            const s_word_ptr = self.volatileWord(.system, target, 0, 0, v_word);
-            _ = @atomicRmw(u64, s_word_ptr, .Or, v_mask, .acq_rel);
-        } else {
-            const c_word_ptr = self.volatileWord(.complex, target, id.vnuma, id.complex, t_word);
-            _ = @atomicRmw(u64, c_word_ptr, .And, ~t_mask, .acq_rel);
-
-            if (!self.clearBitAndPropagate(target,
-                .complex, id.vnuma, id.complex, t_word, thresh_complex,
-                .vnuma, id.vnuma, 0, c_word, c_mask)) return;
-
-            _ = self.clearBitAndPropagate(target,
-                .vnuma, id.vnuma, 0, c_word, thresh_vnuma,
-                .system, 0, 0, v_word, v_mask);
+    fn setRedirection(self: *Indirector, target: u16) void {
+        var current = self.snapshot();
+        while (true) {
+            if (current.redirection == target) return;
+            var next = current;
+            next.redirection = target;
+            current = self.atomic().cmpxchgWeak(current, next, .acq_rel, .acquire) orelse return;
         }
     }
 };
 
-// @@@ big scary fucky layout @@@
-
-const Layout = struct {
-    off_steal_system: usize,
-    off_steal_vnuma_base: usize,
-    off_steal_complex_base: usize,
-
-    off_pe_vnuma: usize,
-
-    off_sleep_system: usize,
-    off_sleep_vnuma_base: usize,
-    off_sleep_complex_base: usize,
-
-    off_exists_system: usize,
-    stride_exists_system: usize,
-    off_exists_vnuma_base: usize,
-    stride_exists_vnuma: usize,
-    off_exists_complex_base: usize,
-    stride_exists_complex: usize,
-
-    off_first_thread: usize,
-    thread_stride: usize,
-    off_first_stack: usize,
-
-    total_size: usize,
-
-    fn init(
-        queue_capacity: u64,
-        stack_size: usize,
-        vnuma_count: u16,
-        max_complexes_per_vnuma: u16,
-        max_threads_per_complex: u16,
-    ) Layout {
-        var lay: Layout = undefined;
-        var offset: usize = @sizeOf(ThreadPool);
-        const N = @as(usize, vnuma_count);
-        const M = @as(usize, max_complexes_per_vnuma);
-        const T = @as(usize, max_threads_per_complex);
-        const stride_sys = std.mem.alignForward(usize, BitsetHierarchy.words(vnuma_count) * @sizeOf(u64), VOLATILE_STRIDE);
-        const stride_vnu = std.mem.alignForward(usize, BitsetHierarchy.words(max_complexes_per_vnuma) * @sizeOf(u64), VOLATILE_STRIDE);
-        const stride_com = std.mem.alignForward(usize, BitsetHierarchy.words(max_threads_per_complex) * @sizeOf(u64), VOLATILE_STRIDE);
-
-        offset = std.mem.alignForward(usize, offset, VOLATILE_STRIDE);
-
-        // volatile steal
-        lay.off_steal_system = offset;
-        offset += stride_sys;
-
-        lay.off_steal_vnuma_base = offset;
-        offset += stride_vnu * N;
-
-        lay.off_steal_complex_base = offset;
-        offset += stride_com * N * M;
-
-        // volatile sleep
-        lay.off_sleep_system = offset;
-        offset += stride_sys;
-
-        lay.off_sleep_vnuma_base = offset;
-        offset += stride_vnu * N;
-
-        lay.off_sleep_complex_base = offset;
-        offset += stride_com * N * M;
-
-        // exists read-only metadata
-        lay.off_exists_system = offset;
-        lay.stride_exists_system = existsStride(vnuma_count);
-        offset += lay.stride_exists_system;
-
-        lay.off_exists_vnuma_base = offset;
-        lay.stride_exists_vnuma = existsStride(max_complexes_per_vnuma);
-        offset += lay.stride_exists_vnuma * N;
-
-        lay.off_exists_complex_base = offset;
-        lay.stride_exists_complex = existsStride(max_threads_per_complex);
-        offset += lay.stride_exists_complex * N * M;
-
-        // PE array (one u8 per vnuma)
-        lay.off_pe_vnuma = offset;
-        offset += N;
-
-        // threads (page-aligned)
-        lay.off_first_thread = std.mem.alignForward(usize, offset, std.heap.pageSize());
-        lay.thread_stride = Thread.pageAlignedStride(queue_capacity);
-        offset = lay.off_first_thread + lay.thread_stride * N * M * T;
-
-        // stacks (already page-aligned due to thread_stride)
-        lay.off_first_stack = offset;
-        offset += stack_size * N * M * T;
-
-        lay.total_size = offset;
-        return lay;
-    }
-
-    fn existsStride(items: u16) usize {
-        const words = (@as(usize, items) + 63) / 64;
-        return std.math.ceilPowerOfTwoAssert(usize, @max(8, words * 8));
-    }
+const Cluster = struct {
+    first: u16,
+    count: u16,
 };
 
-// @@@ ThreadPool @@@
+const SortTopology = struct {
+    count: u16,
+};
 
+const ActiveState = bitpack struct(u64) {
+    limit: u16,
+    min: u16,
+    max: u16,
+    _reserved: u16 = 0,
+};
+
+allocator: std.mem.Allocator,
 io: std.Io,
+options: Options,
+topology: cpu.Topology,
+topology_map: SortTopology,
+thread_count: u16,
+active: PaddedAtomic(ActiveState, true),
+stopping: std.atomic.Value(bool),
 
-queue_capacity: u64,
-stack_size: usize,
-steal_threshold_complex: u16,
-steal_threshold_vnuma: u16,
-spin_iterations: usize,
-spin_idle_threshold: usize,
-yield_idle_threshold: usize,
-batch_size: u64,
+last_scale_ns: PaddedAtomic(u64, true),
+sidecar: ?*io_sidecar.Sidecar = null,
+buffers: ?*io_buffer_pool.Pool = null,
+/// Subscriptions currently draining for migration. Shrink waits for these to
+/// finish, so a target worker stays active until it has armed the new request.
+migrations_pending: std.atomic.Value(u32) = .init(0),
 
-thread_count: PaddedAtomic(u16, true),
-thread_count_claimed: PaddedAtomic(u16, true),
-stopping: PaddedAtomic(bool, true),
+threadlocal var tls_worker: ?*Thread = null;
 
-bitset: BitsetHierarchy,
-
-addr_first_thread: usize,
-thread_stride: usize,
-addr_first_stack: usize,
-
-sorted_threads: []PhysThreadId,
-sorted_threads_capacity: usize,
-thread_ids: []ThreadId,
-gpa: std.mem.Allocator,
-layout_total_size: usize,
-
-fn threadSlotIndex(self: *const ThreadPool, id: ThreadId) usize {
-    const T = @as(usize, self.bitset.max_threads_per_complex);
-    const C = @as(usize, self.bitset.max_complexes_per_vnuma);
-    return @as(usize, id.vnuma) * C * T + @as(usize, id.complex) * T + @as(usize, id.thread);
+fn nowNs(io: std.Io) u64 {
+    const timestamp = std.Io.Clock.awake.now(io);
+    if (timestamp.nanoseconds <= 0) return 0;
+    return @intCast(timestamp.nanoseconds);
 }
 
-pub fn writeBitSteal(self: *ThreadPool, id: ThreadId, value: bool) void {
-    self.bitset.writeBitAt(.steal, id, value, self.steal_threshold_complex, self.steal_threshold_vnuma);
+fn indirectorOffset() usize {
+    return std.mem.alignForward(usize, @sizeOf(ThreadPool), @alignOf(Indirector));
 }
 
-pub fn writeBitSleep(self: *ThreadPool, id: ThreadId, value: bool) void {
-    self.bitset.writeBitAt(.sleep, id, value, 1, 1);
+fn clusterOffset(real_max_threads: u16) usize {
+    const end = indirectorOffset() + @sizeOf(Indirector) * @as(usize, real_max_threads);
+    return std.mem.alignForward(usize, end, @alignOf(Cluster));
 }
 
-pub fn getThread(self: *const ThreadPool, id: ThreadId) *Thread {
-    return @ptrFromInt(self.addr_first_thread + self.threadSlotIndex(id) * self.thread_stride);
+fn threadOffset(real_max_threads: u16) usize {
+    const end = clusterOffset(real_max_threads) + @sizeOf(Cluster) * @as(usize, real_max_threads);
+    return std.mem.alignForward(usize, end, Thread.alignOf());
 }
 
-pub fn stackPagePtr(self: *const ThreadPool, id: ThreadId) *u8 {
-    return @ptrFromInt(self.addr_first_stack + self.threadSlotIndex(id) * self.stack_size);
+fn storageSize(options: *const Options, real_max_threads: u16, committed_threads: u16) usize {
+    const stride = Thread.sizeOf(options.queue_capacity);
+    const end = threadOffset(real_max_threads) + stride * @as(usize, committed_threads);
+    return std.mem.alignForward(usize, end, std.heap.pageSize());
 }
 
-const VnumaInfo = struct { pe: u8, eff_class: u8 };
+pub fn sizeOf(options: *const Options, real_max_threads: u16, configured_threads: u16) usize {
+    return storageSize(options, real_max_threads, configured_threads);
+}
 
-// @@@ layout + init and deinit @@@
+const ClusterSummary = struct {
+    numa: u16,
+    die: u16,
+    hardware_id: u16,
+    first: u16,
+    count: u16,
+    best_capacity: u16,
+};
 
-pub fn init(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    config: Config,
-    topology: *const Topology,
-) !*ThreadPool {
-    config.validate();
+const LocalityOrder = struct {
+    mode: Mode,
+    smt_packing: SmtPacking,
+};
 
-    // clone topology threads
-    const thread_count_input = topology.count();
-    if (thread_count_input == 0) return error.EmptyTopology;
-    var clone_full = try allocator.alloc(PhysThreadId, thread_count_input);
-    errdefer allocator.free(clone_full);
-    @memcpy(clone_full, topology.threads);
-
-    // sort most performant first: efficiency_class descending, then by hardware proximity
-    std.mem.sort(PhysThreadId, clone_full, {}, lessThanSortKey);
-
-    // keep only the most performant threads up to the config cap
-    const trimmed_len = @min(clone_full.len, config.max_thread_count);
-    if (trimmed_len == 0) return error.NoThreadsWithinCap;
-    const clone = clone_full[0..trimmed_len];
-
-    const thread_ids = try allocator.alloc(ThreadId, trimmed_len);
-    errdefer allocator.free(thread_ids);
-
-    // virtual NUMA split + dimension computation
-    var vnuma_infos: std.ArrayListUnmanaged(VnumaInfo) = .{};
-    defer vnuma_infos.deinit(allocator);
-
-    var num_vnumas: u16 = 0;
-    var M: u16 = 0;
-    var T: u16 = 0;
-
-    // global max capacity for absolute P/E scaling across all threads
-    var global_max_cap: u16 = 1;
-    for (clone) |t| {
-        if (t.capacity > global_max_cap) global_max_cap = t.capacity;
+fn localityLessThan(order: LocalityOrder, lhs: cpu.PhysThreadId, rhs: cpu.PhysThreadId) bool {
+    if (lhs.numa != rhs.numa) return lhs.numa < rhs.numa;
+    if (lhs.die != rhs.die) return lhs.die < rhs.die;
+    if (lhs.cluster != rhs.cluster) return lhs.cluster < rhs.cluster;
+    const lhs_capacity = capacityOf(lhs);
+    const rhs_capacity = capacityOf(rhs);
+    if (lhs_capacity != rhs_capacity) {
+        return if (order.mode == .efficiency_first) lhs_capacity < rhs_capacity else lhs_capacity > rhs_capacity;
     }
+    if (order.smt_packing == .interlaced) {
+        if (lhs.core != rhs.core) return lhs.core < rhs.core;
+        return lhs.thread < rhs.thread;
+    }
+    if (lhs.thread != rhs.thread) return lhs.thread < rhs.thread;
+    return lhs.core < rhs.core;
+}
 
-    var i: usize = 0;
-    while (i < clone.len) {
-        const vnuma_end = initVnumaEnd(clone, i);
+fn clusterLessThan(mode: Mode, lhs: ClusterSummary, rhs: ClusterSummary) bool {
+    if (lhs.best_capacity != rhs.best_capacity) {
+        return if (mode == .efficiency_first) lhs.best_capacity < rhs.best_capacity else lhs.best_capacity > rhs.best_capacity;
+    }
+    if (lhs.numa != rhs.numa) return lhs.numa < rhs.numa;
+    if (lhs.die != rhs.die) return lhs.die < rhs.die;
+    return lhs.hardware_id < rhs.hardware_id;
+}
 
-        const pe = initComputePe(clone, i, vnuma_end - i, global_max_cap);
-        try vnuma_infos.append(allocator, .{ .pe = pe, .eff_class = clone[i].efficiency_class });
+fn sortTopology(allocator: std.mem.Allocator, threads: []cpu.PhysThreadId, mode: Mode, smt_packing: SmtPacking) !void {
+    if (threads.len == 0) return;
+    std.mem.sort(cpu.PhysThreadId, threads, LocalityOrder{
+        .mode = mode,
+        .smt_packing = smt_packing,
+    }, localityLessThan);
 
-        var complexes_in_vnuma: u16 = 0;
-        var c: usize = i;
-        while (c < vnuma_end) {
-            const complex_end = initClusterEnd(clone, c, vnuma_end);
-            const threads_in_complex: u16 = @intCast(complex_end - c);
-            if (threads_in_complex > T) T = threads_in_complex;
-            complexes_in_vnuma += 1;
-            c = complex_end;
+    const summaries = try allocator.alloc(ClusterSummary, threads.len);
+    defer allocator.free(summaries);
+    var summary_count: usize = 0;
+    var index: usize = 0;
+    while (index < threads.len) {
+        const first = index;
+        const physical = threads[index];
+        var best_capacity: u16 = 0;
+        while (index < threads.len and sameCluster(physical, threads[index])) : (index += 1) {
+            best_capacity = @max(best_capacity, capacityOf(threads[index]));
         }
-        if (complexes_in_vnuma > M) M = complexes_in_vnuma;
-
-        i = vnuma_end;
-        num_vnumas += 1;
+        summaries[summary_count] = .{
+            .numa = physical.numa,
+            .die = physical.die,
+            .hardware_id = physical.cluster,
+            .first = @intCast(first),
+            .count = @intCast(index - first),
+            .best_capacity = best_capacity,
+        };
+        summary_count += 1;
     }
 
-    // clamp
-    const total_slots = @as(usize, num_vnumas) * @as(usize, M) * @as(usize, T);
-    if (total_slots > MAX_THREADS) return error.TopologyTooLarge;
+    std.mem.sort(ClusterSummary, summaries[0..summary_count], mode, clusterLessThan);
 
-    // compute layout
-    const layout = Layout.init(config.queue_capacity, config.stack_size, num_vnumas, M, T);
+    const copy = try allocator.dupe(cpu.PhysThreadId, threads);
+    defer allocator.free(copy);
+    var destination: usize = 0;
+    for (summaries[0..summary_count]) |summary| {
+        const first: usize = summary.first;
+        const count: usize = summary.count;
+        @memcpy(
+            threads[destination..][0..count],
+            copy[first..][0..count],
+        );
+        destination += count;
+    }
+    std.debug.assert(destination == threads.len);
+}
 
-    // allocate virtual memory
-    const addr = try VPA.reserveVirtualRegion(layout.total_size);
-    errdefer _ = VPA.releaseVirtualRegion(addr, layout.total_size);
+pub fn init(allocator: std.mem.Allocator, io: std.Io, options: *const Options) !*ThreadPool {
+    options.validate();
 
-    // commit metadata region: header + volatile bitsets + exists masks
-    try VPA.commitVirtualPages(addr, layout.off_first_thread);
-    const self: *ThreadPool = @ptrFromInt(addr);
+    var topology = try cpu.Topology.init(allocator, io);
+    errdefer topology.deinit();
+    try topology.load();
+    if (topology.count() == 0) return error.NoThreads;
+    const real_max_threads: u16 = @intCast(topology.count());
 
-    // zero volatile + exists region before first thread
-    const z_start = layout.off_steal_system;
-    const z_end = layout.off_first_thread;
-    @memset(@as([*]u8, @ptrFromInt(addr + z_start))[0 .. z_end - z_start], 0);
+    try sortTopology(allocator, topology.threads, options.mode, options.smt_packing);
 
-    // populate header
+    const thread_count: u16 = @min(options.max_threads, real_max_threads);
+    const initial_active: u16 = @min(options.init_threads, thread_count);
+    const pool_size = sizeOf(options, real_max_threads, thread_count);
+    const storage = try std.heap.page_allocator.alignedAlloc(
+        u8,
+        std.mem.Alignment.fromByteUnits(Thread.alignOf()),
+        pool_size,
+    );
+    errdefer std.heap.page_allocator.free(storage);
+
+    const self: *ThreadPool = @ptrCast(storage.ptr);
     self.* = .{
+        .allocator = allocator,
         .io = io,
-
-        .queue_capacity = config.queue_capacity,
-        .stack_size = config.stack_size,
-        .steal_threshold_complex = config.steal_threshold_complex,
-        .steal_threshold_vnuma = config.steal_threshold_vnuma,
-        .spin_iterations = config.spin_iterations,
-        .spin_idle_threshold = config.spin_idle_threshold,
-        .yield_idle_threshold = config.yield_idle_threshold,
-        .batch_size = config.batch_size,
-
-        .thread_count = .init(0),
-        .thread_count_claimed = .init(0),
+        .options = options.*,
+        .topology = topology,
+        .topology_map = .{ .count = 0 },
+        .thread_count = thread_count,
+        .active = .init(.{
+            .limit = initial_active,
+            .min = 1,
+            .max = thread_count,
+        }),
         .stopping = .init(false),
-
-        .bitset = .{
-            .volatile_stride = .{
-                .system = @intCast(std.mem.alignForward(usize, BitsetHierarchy.words(num_vnumas) * @sizeOf(u64), VOLATILE_STRIDE)),
-                .vnuma = @intCast(std.mem.alignForward(usize, BitsetHierarchy.words(M) * @sizeOf(u64), VOLATILE_STRIDE)),
-                .complex = @intCast(std.mem.alignForward(usize, BitsetHierarchy.words(T) * @sizeOf(u64), VOLATILE_STRIDE)),
-            },
-            .volatile_addr = .{
-                .steal = .{
-                    .system = addr + layout.off_steal_system,
-                    .vnuma = addr + layout.off_steal_vnuma_base,
-                    .complex = addr + layout.off_steal_complex_base,
-                },
-                .sleep = .{
-                    .system = addr + layout.off_sleep_system,
-                    .vnuma = addr + layout.off_sleep_vnuma_base,
-                    .complex = addr + layout.off_sleep_complex_base,
-                },
-            },
-            .exists_addr = .{
-                .system = addr + layout.off_exists_system,
-                .vnuma = addr + layout.off_exists_vnuma_base,
-                .complex = addr + layout.off_exists_complex_base,
-            },
-            .exists_stride = .{
-                .system = @intCast(layout.stride_exists_system),
-                .vnuma = @intCast(layout.stride_exists_vnuma),
-                .complex = @intCast(layout.stride_exists_complex),
-            },
-            .pe_addr = addr + layout.off_pe_vnuma,
-            .vnuma_count = num_vnumas,
-            .max_complexes_per_vnuma = M,
-            .max_threads_per_complex = T,
-        },
-
-        .addr_first_thread = addr + layout.off_first_thread,
-        .thread_stride = layout.thread_stride,
-        .addr_first_stack = addr + layout.off_first_stack,
-
-        .sorted_threads = clone,
-        .sorted_threads_capacity = clone_full.len,
-        .thread_ids = thread_ids,
-        .gpa = allocator,
-        .layout_total_size = layout.total_size,
+        .last_scale_ns = .init(nowNs(io)),
     };
 
-    // populate exists masks + PE + thread structs
-    try populateLayout(self, clone, vnuma_infos.items, thread_ids);
+    if (io_driver.needsSidecar()) {
+        self.sidecar = try io_sidecar.Sidecar.init(allocator, 4);
+    }
+    errdefer if (self.sidecar) |sidecar| sidecar.deinit();
+    if (io_driver.capabilities().pbuf_ring) {
+        const tier_configs: []const io_buffer_pool.TierConfig = if (options.buffer_tiers) |tiers|
+            tiers
+        else
+            &io_buffer_pool.default_configs;
+        self.buffers = try io_buffer_pool.Pool.init(allocator, tier_configs);
+    }
+    errdefer if (self.buffers) |buffers| buffers.deinit();
 
+    var spawned: u16 = 0;
+    errdefer {
+        self.stopping.store(true, .release);
+        for (0..spawned) |i| {
+            const thread = self.getThread(@intCast(i));
+            thread.wake();
+            if (thread.internal) |handle| handle.join();
+        }
+    }
+
+    self.buildTopologyMap();
+    for (0..thread_count) |i| self.initThread(@intCast(i));
+    self.refreshRedirections(initial_active);
+
+    // We build the slots and redirections before starting the workers.
+    for (0..thread_count) |i| {
+        try self.startThread(@intCast(i));
+        spawned += 1;
+    }
+
+    // We create each backend on its worker thread, so we wait for every worker
+    // to report success before returning a usable pool.
+    for (0..thread_count) |i| {
+        const thread = self.getThread(@intCast(i));
+        while (!thread.startup_done.load(.acquire)) {
+            std.Thread.yield() catch {};
+        }
+        if (thread.startup_error) |err| return err;
+    }
     return self;
 }
 
-fn lessThanSortKey(_: void, a: PhysThreadId, b: PhysThreadId) bool {
-    if (a.efficiency_class != b.efficiency_class) return a.efficiency_class > b.efficiency_class;
-    if (a.numa != b.numa) return a.numa < b.numa;
-    if (a.cluster != b.cluster) return a.cluster < b.cluster;
-    if (a.core != b.core) return a.core < b.core;
-    return a.thread < b.thread;
-}
-
-fn initVnumaEnd(clone: []const PhysThreadId, start: usize) usize {
-    const base_numa = clone[start].numa;
-    const base_eff = clone[start].efficiency_class;
-    var j = start + 1;
-    while (j < clone.len and clone[j].numa == base_numa and clone[j].efficiency_class == base_eff) : (j += 1) {}
-    return j;
-}
-
-fn initClusterEnd(clone: []const PhysThreadId, start: usize, end: usize) usize {
-    const base_cluster = clone[start].cluster;
-    var j = start + 1;
-    while (j < end and clone[j].cluster == base_cluster) : (j += 1) {}
-    return j;
-}
-
-fn initCoreEnd(clone: []const PhysThreadId, start: usize, complex_end: usize) usize {
-    const base_core = clone[start].core;
-    var j = start + 1;
-    while (j < complex_end and clone[j].core == base_core) : (j += 1) {}
-    return j;
-}
-
-fn initTwinIndex(thread_idx: u16, sibling_rel: u16, siblings_on_core: u16) u16 {
-    const twin_rel: u16 = if (sibling_rel % 2 == 0) blk: {
-        if (sibling_rel + 1 < siblings_on_core)
-            break :blk sibling_rel + 1
-        else
-            break :blk sibling_rel;
-    } else sibling_rel - 1;
-    return thread_idx - sibling_rel + twin_rel;
-}
-
-fn initComputePe(clone: []const PhysThreadId, start: usize, count: usize, global_max_cap: u16) u8 {
-    if (global_max_cap == 0) return 0;
-    var sum: u32 = 0;
-    for (clone[start .. start + count]) |t| sum += t.capacity;
-    const avg = sum / @as(u32, @intCast(count));
-    const scaled = (avg * 255) / global_max_cap;
-    return @intCast(@min(scaled, 255));
-}
-
-fn initPopulateThreadSlot(
-    self: *ThreadPool,
-    id: ThreadId,
-    phys: PhysThreadId,
-    thread_ids: []ThreadId,
-    sort_i: *usize,
-) !void {
-    thread_ids[sort_i.*] = id;
-    sort_i.* += 1;
-
-    const thread_addr = self.addr_first_thread + self.threadSlotIndex(id) * self.thread_stride;
-    try VPA.commitVirtualPages(thread_addr, self.thread_stride);
-
-    const thread = self.getThread(id);
-    thread.active.value = .init(false);
-    thread.sleep_futex.value = .init(.wake);
-    thread.id = id;
-    thread.pin_id = phys._key;
-    thread.capacity = phys.capacity;
-    thread.parent = self;
-    thread.fba = InplaceBufferAllocator.init(
-        self.stackPagePtr(id),
-        self.stack_size,
-    );
-
-    const queue_ptr = @intFromPtr(thread) + Thread.offsetQueue();
-    const q = @as(*Queue, @ptrFromInt(queue_ptr));
-    q.* = undefined;
-    _ = Queue.initAtPtr(queue_ptr, self.queue_capacity);
-}
-
-fn populateLayout(
-    self: *ThreadPool,
-    clone: []const PhysThreadId,
-    vnuma_infos: []const VnumaInfo,
-    thread_ids: []ThreadId,
-) !void {
-    var sort_i: usize = 0;
-    var vnuma_idx: u16 = 0;
-    var vi: usize = 0;
-
-    while (vi < clone.len) {
-        const vnuma_end = initVnumaEnd(clone, vi);
-        try populateVnuma(self, clone, vi, vnuma_end, vnuma_idx, vnuma_infos[vnuma_idx].pe, thread_ids, &sort_i);
-        vi = vnuma_end;
-        vnuma_idx += 1;
+pub fn deinit(self: *ThreadPool) void {
+    self.stopping.store(true, .release);
+    for (0..self.thread_count) |i| {
+        const thread = self.getThread(@intCast(i));
+        thread.wake();
+        if (thread.internal) |handle| handle.join();
+        thread.internal = null;
     }
+
+    if (self.buffers) |buffers| buffers.deinit();
+    if (self.sidecar) |sidecar| sidecar.deinit();
+
+    const real_max_threads = self.getRealMaxThreads();
+    const pool_size = sizeOf(&self.options, real_max_threads, self.thread_count);
+    const ptr = @intFromPtr(self);
+    self.topology.deinit();
+    const bytes: [*]u8 = @ptrFromInt(ptr);
+    std.heap.page_allocator.free(bytes[0..pool_size]);
 }
 
-fn populateVnuma(
-    self: *ThreadPool,
-    clone: []const PhysThreadId,
-    vnuma_start: usize,
-    vnuma_end: usize,
-    vnuma_idx: u16,
-    pe: u8,
-    thread_ids: []ThreadId,
-    sort_i: *usize,
-) !void {
-    self.bitset.existsSetBit(.system, 0, 0, vnuma_idx);
-    self.bitset.pe(vnuma_idx).* = pe;
+fn capacityOf(thread: cpu.PhysThreadId) u16 {
+    return if (thread.capacity == 0) 1024 else thread.capacity;
+}
 
-    var complex_idx: u16 = 0;
-    var c = vnuma_start;
-    while (c < vnuma_end) {
-        const complex_end = initClusterEnd(clone, c, vnuma_end);
-        try populateComplex(self, clone, c, complex_end, vnuma_idx, complex_idx, thread_ids, sort_i);
-        c = complex_end;
-        complex_idx += 1;
+fn capacityInverse(capacity: u16) u32 {
+    return (@as(u32, 1024) << 16) / capacity;
+}
+
+fn effectiveLoad(load: u64, inv_capacity: u32) u32 {
+    const scaled = (load * inv_capacity) >> 16;
+    return @intCast(@min(scaled, std.math.maxInt(u32)));
+}
+
+fn averageActiveCapacity(self: *const ThreadPool, limit: u16) u64 {
+    var total: u64 = 0;
+    for (0..limit) |i| total += capacityOf(self.topology.threads[@intCast(i)]);
+    return @max(1, total / limit);
+}
+
+fn sameCluster(lhs: cpu.PhysThreadId, rhs: cpu.PhysThreadId) bool {
+    return lhs.numa == rhs.numa and lhs.die == rhs.die and lhs.cluster == rhs.cluster;
+}
+
+fn buildTopologyMap(self: *ThreadPool) void {
+    var cluster_count: u16 = 0;
+    var i: u16 = 0;
+    while (i < self.getRealMaxThreads()) {
+        const first = i;
+        const physical = self.topology.threads[i];
+        while (i < self.getRealMaxThreads() and sameCluster(physical, self.topology.threads[i])) : (i += 1) {}
+        const cluster = self.getCluster(cluster_count);
+        cluster.* = .{
+            .first = first,
+            .count = i - first,
+        };
+        cluster_count += 1;
     }
+    self.topology_map.count = cluster_count;
 }
 
-fn populateComplex(
-    self: *ThreadPool,
-    clone: []const PhysThreadId,
-    complex_start: usize,
-    complex_end: usize,
-    vnuma_idx: u16,
-    complex_idx: u16,
-    thread_ids: []ThreadId,
-    sort_i: *usize,
-) !void {
-    self.bitset.existsSetBit(.vnuma, vnuma_idx, 0, complex_idx);
-
-    var thread_idx: u16 = 0;
-    var t = complex_start;
-    while (t < complex_end) {
-        const core_end = initCoreEnd(clone, t, complex_end);
-        const siblings_on_core: u16 = @intCast(core_end - t);
-
-        for (t..core_end) |s| {
-            const sibling_rel: u16 = @intCast(s - t);
-            self.bitset.existsSetBit(.complex, vnuma_idx, complex_idx, thread_idx);
-
-            const id = ThreadId{
-                .vnuma = vnuma_idx,
-                .complex = complex_idx,
-                .thread = thread_idx,
-                .twin = initTwinIndex(thread_idx, sibling_rel, siblings_on_core),
-            };
-            try initPopulateThreadSlot(self, id, clone[s], thread_ids, sort_i);
-            thread_idx += 1;
-        }
-        t = core_end;
+fn findCluster(self: *const ThreadPool, thread_index: u16) u16 {
+    for (0..self.topology_map.count) |i| {
+        const cluster = self.getCluster(@intCast(i));
+        if (thread_index >= cluster.first and thread_index < cluster.first + cluster.count) return @intCast(i);
     }
+    unreachable;
 }
 
+fn initThread(self: *ThreadPool, index: u16) void {
+    std.debug.assert(index < self.thread_count);
+    const physical = self.topology.threads[index];
+    const cluster_index = self.findCluster(index);
+    var twin: u16 = PhysIdentity.NO_TWIN;
 
-// @@@ init and deinit @@@
-
-pub fn initThreadTill(self: *ThreadPool, count: u16, batch_size: u16) !enum { wait_for_other, done, stopping } {
-    std.debug.assert(count <= self.thread_ids.len);
-    var current = self.thread_count_claimed.value.load(.acquire);
-    var target = @min(count, current + batch_size);
-    while (true) {
-        if (current == std.math.maxInt(u16)) return .stopping;
-        if (current >= target) return if (self.thread_count.value.load(.acquire) >= count) .done else .wait_for_other;
-        if (self.thread_count_claimed.value.cmpxchgStrong(current, target, .acq_rel, .acquire)) |actual| {
-            current = actual;
-            target = @min(count, current + batch_size);
-            continue;
+    // Sorting may split twins, so search the whole configured list.
+    for (self.topology.threads[0..self.thread_count], 0..) |candidate, candidate_i| {
+        if (candidate_i == index) continue;
+        if (candidate.numa == physical.numa and
+            candidate.die == physical.die and
+            candidate.cluster == physical.cluster and
+            candidate.core == physical.core)
+        {
+            twin = @intCast(candidate_i);
+            break;
         }
-        for (current..target) |i| {
-            try self.initThread(self.thread_ids[@as(u16, @intCast(i))]);
-        }
-
-        // have to wait for others before us to publish if we're ahead
-        while (self.thread_count.value.load(.acquire) != current) {
-            std.atomic.spinLoopHint();
-        }
-        self.thread_count.value.store(target, .release);
-
-        current = target;
-        target = @min(count, current + batch_size);
     }
-}
 
-pub fn initThread(self: *ThreadPool, id: ThreadId) !void {
-    const thread = self.getThread(id);
-    try VPA.commitVirtualPages(@intFromPtr(self.stackPagePtr(id)), self.stack_size);
-    const internal = try std.Thread.spawn(.{
-        .allocator = thread.fba.allocator(),
-        .stack_size = self.stack_size,
-    }, Thread.main, thread);
-    thread.internal = internal;
-}
-
-pub fn wake(self: *ThreadPool, id: ThreadId) void {
-    const thread = self.getThread(id);
-    thread.sleep_futex.value.store(.wake, .release);
-    self.io.futexWake(Thread.SleepFutex, &thread.sleep_futex.value.raw, 1);
-}
-
-pub fn submitFrom(self: *ThreadPool, local_id: ThreadId, jobs: Jobs, bearers: enum { least, spread }) Jobs {
-    const jobs_count = jobs.workload.len;
-    var jobs_consumed: u64 = 0;
-    const threads_budget = jobs_count / @as(usize, @intCast(self.batch_size));
-    var threads_used: usize = 0;
-    const twin_id: ThreadId = .{
-        .vnuma = local_id.vnuma,
-        .complex = local_id.complex,
-        .thread = local_id.twin,
-        .twin = local_id.thread,
+    self.getIndirector(index).* = .{
+        .phys = .{
+            .thread = index - self.getCluster(cluster_index).first,
+            .cluster = cluster_index,
+            ._twin = twin,
+        },
+        .redirection = index,
     };
-    const real_twin = twin_id != local_id;
-    if (real_twin) {
-        if (!self.bitset.readBit(.complex, .sleep, twin_id.vnuma, twin_id.complex, twin_id.thread)
-            and !self.bitset.readBit(.complex, .steal, twin_id.vnuma, twin_id.complex, twin_id.thread)) {
-            const twin = self.getThread(twin_id);
-            const current = twin.getQueue().estimateCountHigher();
-            const target = @min(jobs_count, self.steal_load_threshold -| current);
-            if (target > self.batch_size or threads_budget == 1) {
-                jobs_consumed += twin.getQueue().pushSome(.{
-                    .workload = jobs.workload[@intCast(jobs_consumed)..@intCast(target)],
-                    .load = jobs.load[@intCast(jobs_consumed)..@intCast(target)],
-                });
-                if (jobs_consumed != 0) {
-                    twin.submitLoadCounter(jobs.load[@intCast(consumed)..@intCast(target)]);
-                    threads_used += 1;
+
+    const capacity = capacityOf(physical);
+    const core_capacity = if (twin == PhysIdentity.NO_TWIN)
+        capacity
+    else
+        @max(capacity, capacityOf(self.topology.threads[twin]));
+    const headroom_capacity: u16 = if (twin == PhysIdentity.NO_TWIN or physical.thread == 0)
+        core_capacity
+    else
+        @intCast((@as(u32, core_capacity) * self.options.smt_headroom_percent) / 100);
+
+    const thread = self.getThread(index);
+    thread.* = .{
+        .internal = null,
+        .pool = self,
+        .index = index,
+        .cluster = cluster_index,
+        .inv_capacity = capacityInverse(capacity),
+        .headroom_capacity = headroom_capacity,
+        .load = .init(.{ .immediate = 0, .unorm_ema = 0 }),
+        .last_activity_ns = .init(nowNs(self.io)),
+    };
+    _ = Queue.initAtPtr(
+        @intFromPtr(thread) + Thread.queueOffset(),
+        self.options.queue_capacity,
+    );
+}
+
+fn startThread(self: *ThreadPool, index: u16) !void {
+    const thread = self.getThread(index);
+    std.debug.assert(thread.internal == null);
+    thread.internal = try std.Thread.spawn(.{
+        .stack_size = self.options.stack_size,
+        .allocator = self.allocator,
+    }, Thread.run, .{thread});
+}
+
+fn getIndirector(self: *ThreadPool, index: u16) *Indirector {
+    std.debug.assert(index < self.getRealMaxThreads());
+    return @ptrFromInt(indirectorOffset() + @intFromPtr(self) + @sizeOf(Indirector) * @as(usize, index));
+}
+
+fn getIndirectorConst(self: *const ThreadPool, index: u16) *const Indirector {
+    std.debug.assert(index < self.getRealMaxThreads());
+    return @ptrFromInt(indirectorOffset() + @intFromPtr(self) + @sizeOf(Indirector) * @as(usize, index));
+}
+
+fn getCluster(self: *const ThreadPool, index: u16) *Cluster {
+    std.debug.assert(index < self.getRealMaxThreads());
+    return @ptrFromInt(clusterOffset(self.getRealMaxThreads()) + @intFromPtr(self) + @sizeOf(Cluster) * @as(usize, index));
+}
+
+pub fn getThread(self: *const ThreadPool, index: u16) *Thread {
+    std.debug.assert(index < self.thread_count);
+    const address = @intFromPtr(self) + threadOffset(self.getRealMaxThreads()) + Thread.sizeOf(self.options.queue_capacity) * @as(usize, index);
+    return @ptrFromInt(address);
+}
+
+fn getRealMaxThreads(self: *const ThreadPool) u16 {
+    return @intCast(self.topology.threads.len);
+}
+
+pub fn activeThreads(self: *const ThreadPool) u16 {
+    return self.active.value.load(.acquire).limit;
+}
+
+pub fn setActiveLimit(self: *ThreadPool, requested: u16) void {
+    const limit = @max(1, @min(requested, self.thread_count));
+    self.setActiveLimitBounds(limit, limit);
+}
+
+pub fn setActiveLimitBounds(self: *ThreadPool, requested_min: u16, requested_max: u16) void {
+    std.debug.assert(requested_min <= requested_max);
+    const max = @max(1, @min(requested_max, self.thread_count));
+    const min = @max(1, @min(requested_min, max));
+    self.updateActiveBounds(min, max);
+}
+
+pub fn enableAutoLimit(self: *ThreadPool) void {
+    self.updateActiveBounds(1, self.thread_count);
+}
+
+fn updateActiveBounds(self: *ThreadPool, min: u16, max: u16) void {
+    var current = self.active.value.load(.acquire);
+    while (true) {
+        const requested = @max(min, @min(current.limit, max));
+        // We do not retire a worker that still owns inline event streams.
+        // Standing subscriptions are migrated by the monitor where supported.
+        // IOCP defers a handle that has other outstanding work, so its
+        // subscription keeps the worker active until a later attempt. Sends
+        // finish on their own. The limit may sit above `max` until those
+        // workers clear.
+        var limit = requested;
+        if (limit < current.limit) {
+            var index = current.limit;
+            while (index > limit) : (index -= 1) {
+                if (workerHasLiveEvents(self, index - 1)) {
+                    limit = index;
+                    break;
                 }
             }
         }
-        if (jobs_count == jobs_consumed) return .{
-            .load = jobs.load[jobs_consumed..], // should naturally be len 0
-            .workload = jobs.workload[jobs_consumed..],
+        // We do not retire any worker while a standing subscription is being
+        // handed to a target. The target may not have armed yet, so its current
+        // event count cannot protect it.
+        if (limit < current.limit and self.migrations_pending.load(.acquire) != 0) {
+            limit = current.limit;
+        }
+        if (current.min == min and current.max == max and current.limit == limit) return;
+
+        var next = current;
+        next.min = min;
+        next.max = max;
+        next.limit = limit;
+        current = self.active.value.cmpxchgWeak(current, next, .acq_rel, .acquire) orelse {
+            self.noteScaleChange();
+            self.wakeMonitor(limit);
+            self.refreshRedirections(limit);
+            return;
         };
     }
-    
-    ascent: for ([3]BitsetHierarchy.Tier{ .vnuma, .system }) |tier| {
-        const sleep_bits = self.bitset.readBitsetSlice(tier, .sleep, local_id.vnuma, local_id.complex);
-        const steal_bits = self.bitset.readBitsetSlice(tier, .steal, local_id.vnuma, local_id.complex);
-        
-    }
-}
-inline fn submitComplex(
-    self: *ThreadPool,
-    local_id: ThreadId,
-    twin_id: ThreadId,
-    threads_used: *usize,
-    threads_budget: usize,
-    jobs: Jobs,
-    jobs_count: usize,
-    jobs_consumed: *u64,
-) void {
-    const sleep_bits = self.bitset.readBitsetSlice(tier, .sleep, local_id.vnuma, local_id.complex);
-    const steal_bits = self.bitset.readBitsetSlice(tier, .steal, local_id.vnuma, local_id.complex);
-    for (0..@popCount(self.bitset.))
 }
 
-fn trashInit(self: *ThreadPool) !void {
-    // lock and sync init barriers
-    var current = self.thread_count_claimed.value.load(.acquire);
-    while (true) {
-        const res = self.thread_count_claimed.value.cmpxchgWeak(current, std.math.maxInt(u16), .acq_rel, .acquire);
-        if (res) |actual| {
-            current = actual;
-            std.atomic.spinLoopHint();
+fn workerHasLiveEvents(self: *const ThreadPool, index: u16) bool {
+    const thread = self.getThread(index);
+    return thread.driver.recvSubscriptionCount() != 0 or
+        thread.driver.acceptSubscriptionCount() != 0 or
+        thread.driver.sendOperationCount() != 0;
+}
+
+fn growActiveLimit(self: *ThreadPool, requested: u16, allow_cluster_boundary: bool) void {
+    var current = self.active.value.load(.acquire);
+    while (current.limit < current.max) {
+        const limit = @min(requested, current.max);
+        if (limit <= current.limit) return;
+        if (!allow_cluster_boundary and self.startsCluster(current.limit)) return;
+
+        var next = current;
+        next.limit = limit;
+        current = self.active.value.cmpxchgWeak(current, next, .acq_rel, .acquire) orelse {
+            self.noteScaleChange();
+            self.wakeMonitor(limit);
+            self.refreshRedirections(limit);
+            return;
+        };
+    }
+}
+
+fn sleepOne(self: *ThreadPool, observed: ActiveState) bool {
+    std.debug.assert(observed.limit > observed.min);
+    var next = observed;
+    next.limit -= 1;
+    const result = self.active.value.cmpxchgWeak(observed, next, .acq_rel, .acquire);
+    if (result != null) return false;
+    self.noteScaleChange();
+    self.resetRetiredEma(next.limit, observed.limit);
+    self.refreshRedirections(next.limit);
+    return true;
+}
+
+fn resetThreadEma(self: *ThreadPool, index: u16) void {
+    const counter = &self.getThread(index).load;
+    var current = counter.value.load(.monotonic);
+    while (current.unorm_ema != 0) {
+        var next = current;
+        next.unorm_ema = 0;
+        current = counter.value.cmpxchgWeak(current, next, .release, .monotonic) orelse return;
+    }
+}
+
+fn resetRetiredEma(self: *ThreadPool, first: u16, end: u16) void {
+    // Shrink only starts when immediate load is zero.
+    for (first..end) |i| self.resetThreadEma(@intCast(i));
+}
+
+fn noteScaleChange(self: *ThreadPool) void {
+    self.last_scale_ns.value.store(nowNs(self.io), .release);
+}
+
+fn wakeMonitor(self: *ThreadPool, limit: u16) void {
+    if (limit > 1) self.getThread(0).wake();
+}
+
+fn shrinkMonitorActive(self: *const ThreadPool) bool {
+    const state = self.active.value.load(.acquire);
+    return state.limit > state.min;
+}
+
+fn maybeShrink(self: *ThreadPool) void {
+    if (self.stopping.load(.acquire)) return;
+    // A migration reservation covers both the source drain and the target arm.
+    // We wait for it before retiring another worker, especially the target.
+    if (self.migrations_pending.load(.acquire) != 0) return;
+    const state = self.active.value.load(.acquire);
+    if (state.limit <= state.min) return;
+    const limit = state.limit;
+
+    const timestamp = nowNs(self.io);
+    var demand_capacity: u128 = 0;
+    var last_activity: u64 = 0;
+
+    for (0..limit) |i| {
+        const index: u16 = @intCast(i);
+        const thread = self.getThread(index);
+        const load = thread.loadSnapshot();
+        if (load.immediate != 0) return;
+        demand_capacity += @as(u128, load.unorm_ema) * capacityOf(self.topology.threads[index]);
+        last_activity = @max(
+            last_activity,
+            thread.last_activity_ns.value.load(.acquire),
+        );
+    }
+
+    if (last_activity == 0) last_activity = timestamp;
+    const idle_ns = timestamp -| last_activity;
+    if (idle_ns < self.options.shrink_after_ns) return;
+
+    const last_scale = self.last_scale_ns.value.load(.acquire);
+    if (timestamp -| last_scale < self.options.shrink_cooldown_ns) return;
+
+    const half_lives = idle_ns / self.options.ema_half_life_ns;
+    const decayed_capacity = if (half_lives >= 127)
+        0
+    else
+        demand_capacity >> @as(u7, @intCast(half_lives));
+
+    const required_capacity: u128 = (decayed_capacity +
+        (self.options.max_load_per_thread - 1)) / self.options.max_load_per_thread;
+    var remaining_capacity: u128 = 0;
+    // The active prefix is performance ordered.
+    for (0..limit - 1) |i| {
+        remaining_capacity += self.getThread(@intCast(i)).headroom_capacity;
+    }
+
+    const trailing = self.getCluster(self.findCluster(limit - 1));
+    const occupancy = self.activeCount(trailing, limit);
+    const domain_size = self.configuredCount(trailing);
+    // Domain headroom is 2x at full occupancy and 1x at the last thread.
+    if (domain_size > 1 and occupancy > 1) {
+        const lhs = remaining_capacity * (@as(u128, domain_size) - 1);
+        const rhs = required_capacity * (@as(u128, domain_size) + occupancy - 2);
+        if (lhs < rhs) return;
+    } else if (remaining_capacity < required_capacity) {
+        return;
+    }
+
+    // We never retire a worker that still owns inline event streams. Sends are
+    // finite and simply delay the shrink. Standing receive and accept
+    // subscriptions drain and move to another active worker when the backend
+    // supports it, and the shrink waits until the migration is armed there. On
+    // IOCP a handle with other outstanding work stays on its worker, and the
+    // migration retries on a later monitor pass.
+    const guard_index = limit - 1;
+    const guard = self.getThread(guard_index);
+    if (guard.driver.recvSubscriptionCount() != 0 or
+        guard.driver.acceptSubscriptionCount() != 0)
+    {
+        if (io_driver.capabilities().subscription_migration and
+            self.migrations_pending.load(.acquire) == 0)
+        {
+            const command = std.heap.page_allocator.create(ThreadCommand) catch return;
+            command.* = .{ .func = runMigrateCommand };
+            _ = self.migrations_pending.fetchAdd(1, .acq_rel);
+            self.postCommand(guard_index, command);
         }
-        else break;
+        return;
     }
-    // current is now the last valid value
-    while (self.thread_count.value.load(.acquire) != current) {
-        try std.Thread.yield();
+    if (guard.driver.sendOperationCount() != 0) return;
+
+    _ = self.sleepOne(state);
+}
+
+/// Pick another active worker for a standing subscription. Least immediate
+/// load wins, and ties go to the higher index so monitor worker 0 is not the
+/// default destination.
+fn selectMigrationTarget(self: *const ThreadPool, source_index: u16) ?u16 {
+    const limit = self.active.value.load(.acquire).limit;
+    var best: ?u16 = null;
+    var best_score: u64 = std.math.maxInt(u64);
+    var index: u16 = 0;
+    while (index < limit) : (index += 1) {
+        if (index == source_index) continue;
+        const load = self.getThread(index).loadSnapshot();
+        const score = (@as(u64, load.immediate) << 32) | load.unorm_ema;
+        if (best == null or score <= best_score) {
+            best = index;
+            best_score = score;
+        }
+    }
+    return best;
+}
+
+fn postCommand(self: *ThreadPool, index: u16, command: *ThreadCommand) void {
+    const thread = self.getThread(index);
+    var head = thread.commands.load(.acquire);
+    while (true) {
+        command.next = head;
+        head = thread.commands.cmpxchgWeak(head, command, .acq_rel, .acquire) orelse break;
+    }
+    thread.wake();
+}
+
+fn redirectTargetFor(self: *const ThreadPool, index: u16, limit: u16) u16 {
+    const indirector = self.getIndirectorConst(index).snapshot();
+    if (indirector.phys.getTwin()) |twin| {
+        if (twin < limit) return twin;
+    }
+
+    const cluster = self.getCluster(indirector.phys.cluster);
+    const active = self.activeCount(cluster, limit);
+    if (active != 0) {
+        return cluster.first + indirector.phys.thread % active;
+    }
+
+    // An inactive cluster spreads over the active prefix.
+    return index % limit;
+}
+
+fn refreshRedirections(self: *ThreadPool, limit: u16) void {
+    for (0..self.thread_count) |i| {
+        const index: u16 = @intCast(i);
+        const target = if (index < limit) index else self.redirectTargetFor(index, limit);
+        self.getIndirector(index).setRedirection(target);
     }
 }
 
-pub fn deinit(self: *ThreadPool) !void {
-    const stopping = self.stopping.value.cmpxchgStrong(false, true, .acq_rel, .acquire);
-    if (stopping) |y| if (y) return error.AlreadyDeinitializing;
-    try self.trashInit();
-    for (self.thread_ids) |id| {
-        const thread = self.getThread(id);
-        thread.internal.join();
+pub fn targetThread(self: *const ThreadPool, index: u16) u16 {
+    std.debug.assert(index < self.thread_count);
+    const limit = self.active.value.load(.acquire).limit;
+    if (index < limit) return index;
+
+    const redirect = self.getIndirectorConst(index).snapshot().redirection;
+    if (redirect < limit and redirect != index) return redirect;
+    return self.redirectTargetFor(index, limit);
+}
+
+fn activeClusterCount(self: *const ThreadPool, limit: u16) u16 {
+    for (0..self.topology_map.count) |i| {
+        if (self.getCluster(@intCast(i)).first >= limit) return @intCast(i);
     }
-    self.gpa.free(self.sorted_threads.ptr[0..self.sorted_threads_capacity]);
-    self.gpa.free(self.thread_ids);
-    try VPA.releaseVirtualRegion(@intFromPtr(self), self.layout_total_size);
+    return self.topology_map.count;
+}
+
+fn activeCount(self: *const ThreadPool, cluster: *const Cluster, limit: u16) u16 {
+    _ = self;
+    if (cluster.first >= limit) return 0;
+    return @min(cluster.count, limit - cluster.first);
+}
+
+fn configuredCount(self: *const ThreadPool, cluster: *const Cluster) u16 {
+    const end = @min(@as(u32, cluster.first) + cluster.count, self.thread_count);
+    return @intCast(end - cluster.first);
+}
+
+fn startsCluster(self: *const ThreadPool, index: u16) bool {
+    const cluster = self.getCluster(self.findCluster(index));
+    return cluster.first == index;
+}
+
+fn primaryCluster(self: *const ThreadPool, identity: u16, limit: u16) u16 {
+    const count = self.activeClusterCount(limit);
+    var best: u16 = 0;
+    var best_weight: u32 = 0;
+    for (0..count) |i| {
+        const cluster_index: u16 = @intCast(i);
+        const weight = clusterMix(identity, cluster_index);
+        if (i == 0 or weight > best_weight) {
+            best = cluster_index;
+            best_weight = weight;
+        }
+    }
+    return best;
+}
+
+fn mix(value: u64) u32 {
+    var x = value +% 0x9E3779B97F4A7C15;
+    x = (x ^ (x >> 30)) *% 0xBF58476D1CE4E5B9;
+    x = (x ^ (x >> 27)) *% 0x94D049BB133111EB;
+    x = x ^ (x >> 31);
+    return @truncate(x >> 32);
+}
+
+fn clusterMix(identity: u16, cluster_index: u16) u32 {
+    return mix(@as(u64, identity) ^ (@as(u64, cluster_index) << 32));
+}
+
+const PushReport = struct { accepted: usize, threads_used: u16 };
+const PushContext = struct {
+    thread: *Thread,
+    jobs: QueueExternalImmutableJobs,
+};
+
+fn sliceJobs(jobs: Jobs, first: usize) Jobs {
+    return .{ .workload = jobs.workload[first..], .load = jobs.load[first..] };
+}
+
+fn prefixJobs(jobs: Jobs, count: usize) Jobs {
+    return .{ .workload = jobs.workload[0..count], .load = jobs.load[0..count] };
+}
+
+fn totalLoad(loads: []const u16) u32 {
+    var total: u32 = 0;
+    for (loads) |load| total +|= load;
+    return total;
+}
+
+fn affordableCount(loads: []const u16, budget: u32, inv_capacity: u32) usize {
+    var raw_total: u64 = 0;
+    for (loads, 0..) |load, i| {
+        raw_total += load;
+        if (effectiveLoad(raw_total, inv_capacity) > budget) return i;
+    }
+    return loads.len;
+}
+
+fn rejectedLoadAllowsBoundary(self: *const ThreadPool, limit: u16, jobs: Jobs, accepted: usize) bool {
+    if (accepted == 0) return true;
+    if (accepted >= jobs.workload.len) return false;
+    const average_capacity = self.averageActiveCapacity(limit);
+    const rejected_load = (@as(u64, totalLoad(jobs.load[accepted..])) * 1024) / average_capacity;
+    return rejected_load >= self.options.max_load_per_thread;
+}
+
+fn loadOfViews(loads: View(u16)) u32 {
+    return totalLoad(loads.first) +| totalLoad(loads.second);
+}
+
+fn copyIntoViews(comptime T: type, source: []const T, destination: View(T)) void {
+    const count = destination.first.len + destination.second.len;
+    const claimed_source = source[0..count];
+    @memcpy(destination.first, claimed_source[0..destination.first.len]);
+    @memcpy(destination.second, claimed_source[destination.first.len..]);
+}
+
+fn publish(ctx: PushContext, internal: QueueInternalJobs) void {
+    copyIntoViews(Workload, ctx.jobs.workload, internal.workload);
+    copyIntoViews(u16, ctx.jobs.load, internal.load);
+    const amount = effectiveLoad(loadOfViews(internal.load), ctx.thread.inv_capacity);
+    addLoad(&ctx.thread.load, amount);
+}
+
+fn addLoad(counter: *PaddedAtomic(Load, true), amount: u32) void {
+    var current = counter.value.load(.monotonic);
+    while (true) {
+        const next: Load = .{
+            .immediate = current.immediate +| amount,
+            .unorm_ema = current.unorm_ema,
+        };
+        current = counter.value.cmpxchgWeak(current, next, .release, .monotonic) orelse return;
+    }
+}
+
+fn completeLoad(self: *ThreadPool, thread: *Thread, amount: u32) void {
+    subtractAndSample(self, &thread.load, amount);
+}
+
+fn subtractAndSample(self: *const ThreadPool, counter: *PaddedAtomic(Load, true), amount: u32) void {
+    var current = counter.value.load(.monotonic);
+    while (true) {
+        const ema = current.unorm_ema - (current.unorm_ema >> self.options.ema_shift) + (amount >> self.options.ema_shift);
+        const next: Load = .{
+            .immediate = current.immediate -| amount,
+            .unorm_ema = ema,
+        };
+        current = counter.value.cmpxchgWeak(current, next, .release, .monotonic) orelse return;
+    }
+}
+
+fn pushOne(self: *ThreadPool, index: u16, jobs: Jobs) usize {
+    std.debug.assert(jobs.workload.len == jobs.load.len);
+    if (jobs.workload.len == 0) return 0;
+
+    const target = self.targetThread(index);
+    const thread = self.getThread(target);
+    const current_load = thread.load.value.load(.acquire).immediate;
+    const budget = self.options.max_load_per_thread -| current_load;
+
+    var admitted = affordableCount(jobs.load, budget, thread.inv_capacity);
+    if (admitted == 0) {
+        if (current_load != 0) return 0;
+        admitted = 1;
+    }
+
+    const admitted_jobs = prefixJobs(jobs, admitted);
+    const ctx: PushContext = .{
+        .thread = thread,
+        .jobs = .{ .workload = admitted_jobs.workload, .load = admitted_jobs.load },
+    };
+    const accepted = thread.getQueue().produceSome(admitted, ctx, void, publish);
+    if (accepted != 0) thread.wake();
+    return @intCast(accepted);
+}
+
+fn pushCluster(self: *ThreadPool, cluster_index: u16, identity: u16, jobs: Jobs, max_targets: u16, limit: u16) PushReport {
+    const cluster = self.getCluster(cluster_index);
+    const candidates = @min(self.activeCount(cluster, limit), max_targets);
+    if (candidates == 0 or jobs.workload.len == 0) return .{ .accepted = 0, .threads_used = 0 };
+
+    const start = clusterMix(identity, cluster_index) % candidates;
+    var accepted: usize = 0;
+    var used: u16 = 0;
+    var remaining_targets = candidates;
+
+    for (0..candidates) |ordinal| {
+        if (accepted == jobs.workload.len) break;
+        const local_index: u16 = @intCast((start + @as(u32, @intCast(ordinal))) % candidates);
+        const thread_index = cluster.first + local_index;
+        const share = (jobs.workload.len - accepted + remaining_targets - 1) / remaining_targets;
+        const chunk = prefixJobs(sliceJobs(jobs, accepted), share);
+        const consumed = self.pushOne(thread_index, chunk);
+        if (consumed != 0) {
+            accepted += consumed;
+            used += 1;
+        }
+        remaining_targets -= 1;
+    }
+    return .{ .accepted = accepted, .threads_used = used };
+}
+
+pub fn submitLocalized(self: *ThreadPool, hint: *AISF, jobs: Jobs) usize {
+    std.debug.assert(jobs.workload.len == jobs.load.len);
+    if (jobs.workload.len == 0) return 0;
+
+    const initial = hint.snapshot();
+    const limit = self.active.value.load(.acquire).limit;
+    if (limit == 0) return 0;
+
+    const cluster_count = self.activeClusterCount(limit);
+    const primary = self.primaryCluster(initial.identity, limit);
+    const primary_active = self.activeCount(self.getCluster(primary), limit);
+    var accepted: usize = 0;
+    var used: u16 = 0;
+    var targets: u16 = @min(@max(initial.spread, 1), limit);
+
+    for (0..cluster_count) |ordinal| {
+        if (accepted == jobs.workload.len or targets == 0) break;
+        const cluster_index = (primary + @as(u16, @intCast(ordinal))) % cluster_count;
+        const cluster_targets = @min(targets, self.activeCount(self.getCluster(cluster_index), limit));
+        const report = self.pushCluster(cluster_index, initial.identity +% @as(u16, @intCast(ordinal)), sliceJobs(jobs, accepted), cluster_targets, limit);
+        accepted += report.accepted;
+        used += report.threads_used;
+        targets -|= cluster_targets;
+    }
+
+    self.updateHint(hint, limit, primary_active, jobs.workload.len - accepted, accepted != 0, used);
+    if (accepted != jobs.workload.len and initial.spread >= primary_active) self.growActiveLimit(limit + 1, self.rejectedLoadAllowsBoundary(limit, jobs, accepted));
+    return accepted;
+}
+
+fn updateHint(self: *ThreadPool, hint: *AISF, limit: u16, primary_active: u16, remaining: usize, any_accepted: bool, used: u16) void {
+    _ = self;
+    var current = hint.snapshot();
+    while (true) {
+        var next = current;
+        // A resize invalidates the saved width.
+        if (current.submitter_active_limit != 0 and current.submitter_active_limit != limit) {
+            next.spread = @min(current.spread, @max(limit, 1));
+        }
+        next.submitter_active_limit = limit;
+        if (any_accepted) next.frustration -|= 1;
+
+        if (remaining != 0) {
+            if (current.spread < primary_active) {
+                next.spread = current.spread + 1;
+            } else if (current.frustration < 6) {
+                next.identity = current.identity +% 1;
+                next.frustration = current.frustration +| 3;
+            } else {
+                next.spread = current.spread +| 2;
+                next.frustration = 0;
+            }
+        } else if (current.spread > 1 and (used == 0 or used < current.spread)) {
+            next.spread = current.spread - 1;
+        }
+
+        current = hint.atomic().cmpxchgWeak(current, next, .acq_rel, .acquire) orelse return;
+    }
+}
+
+const ClusterScore = struct {
+    index: u16,
+    pressure: u64,
+    tie: u32,
+};
+
+fn clusterPressure(self: *const ThreadPool, cluster: *const Cluster, limit: u16) u64 {
+    const active = self.activeCount(cluster, limit);
+    if (active == 0) return std.math.maxInt(u64);
+    var pressure: u128 = 0;
+    for (cluster.first..cluster.first + active) |i| {
+        const load = self.getThread(@intCast(i)).loadSnapshot();
+        pressure += load.immediate + load.unorm_ema;
+    }
+    const scaled = pressure * 65536 / active;
+    return @intCast(@min(scaled, std.math.maxInt(u64)));
+}
+
+/// `identity` breaks ties.
+pub fn submitGlobal(self: *ThreadPool, identity: u16, jobs: Jobs) usize {
+    std.debug.assert(jobs.workload.len == jobs.load.len);
+    if (jobs.workload.len == 0) return 0;
+
+    const limit = self.active.value.load(.acquire).limit;
+    const count = self.activeClusterCount(limit);
+    if (count == 0) return 0;
+
+    const scores = self.allocator.alloc(ClusterScore, count) catch return 0;
+    defer self.allocator.free(scores);
+    for (scores, 0..) |*score, i| {
+        const cluster = self.getCluster(@intCast(i));
+        score.* = .{
+            .index = @intCast(i),
+            .pressure = self.clusterPressure(cluster, limit),
+            .tie = clusterMix(identity, @intCast(i)),
+        };
+    }
+    std.mem.sort(ClusterScore, scores, {}, struct {
+        fn lessThan(_: void, lhs: ClusterScore, rhs: ClusterScore) bool {
+            if (lhs.pressure != rhs.pressure) return lhs.pressure < rhs.pressure;
+            return lhs.tie > rhs.tie;
+        }
+    }.lessThan);
+
+    const average_capacity = self.averageActiveCapacity(limit);
+    const normalized_load = (@as(u64, totalLoad(jobs.load)) * 1024) / average_capacity;
+    const needed_threads = @max(1, (normalized_load + self.options.max_load_per_thread - 1) / self.options.max_load_per_thread);
+    const selected = @min(@as(usize, count), @min(jobs.workload.len, @as(usize, needed_threads *| 2)));
+    var accepted: usize = 0;
+    for (scores[0..selected], 0..) |score, i| {
+        if (accepted == jobs.workload.len) break;
+        const live = selected - i;
+        const share = (jobs.workload.len - accepted + live - 1) / live;
+        const chunk = prefixJobs(sliceJobs(jobs, accepted), share);
+        const report = self.pushCluster(score.index, identity +% @as(u16, @intCast(i)), chunk, self.activeCount(self.getCluster(score.index), limit), limit);
+        accepted += report.accepted;
+    }
+    if (accepted != jobs.workload.len) self.growActiveLimit(limit + 1, self.rejectedLoadAllowsBoundary(limit, jobs, accepted));
+    return accepted;
+}
+
+/// Submit work that has to run on an active worker. Io handoffs from inactive
+/// workers use this. It deliberately skips the caller's own queue, which may
+/// belong to a retired worker.
+fn submitHandoff(self: *ThreadPool, jobs: Jobs) usize {
+    std.debug.assert(jobs.workload.len == jobs.load.len);
+    if (jobs.workload.len == 0) return 0;
+
+    const caller_hash = mix(@as(u64, @intCast(std.Thread.getCurrentId())));
+    var hint = AISF.init(@truncate(caller_hash), 1);
+    const limit = self.active.value.load(.acquire).limit;
+    if (limit == 0) return 0;
+    const primary = self.primaryCluster(hint.identity, limit);
+    hint.spread = self.activeCount(self.getCluster(primary), limit);
+
+    var accepted = self.submitLocalized(&hint, jobs);
+    if (accepted != jobs.workload.len) {
+        accepted += self.submitGlobal(hint.identity, sliceJobs(jobs, accepted));
+    }
+    return accepted;
+}
+
+/// Submits work, using caller locality when available.
+pub fn submitUnlocalized(self: *ThreadPool, jobs: Jobs) usize {
+    std.debug.assert(jobs.workload.len == jobs.load.len);
+    if (jobs.workload.len == 0) return 0;
+
+    const caller_hash = mix(@as(u64, @intCast(std.Thread.getCurrentId())));
+    var accepted: usize = 0;
+    if (tls_worker) |thread| {
+        if (thread.pool == self) {
+            accepted = self.pushOne(thread.index, jobs);
+            if (accepted != jobs.workload.len) {
+                const limit = self.active.value.load(.acquire).limit;
+                const candidates = self.activeCount(self.getCluster(thread.cluster), limit);
+                accepted += self.pushCluster(thread.cluster, thread.index, sliceJobs(jobs, accepted), candidates, limit).accepted;
+            }
+            if (accepted != jobs.workload.len) accepted += self.submitGlobal(thread.index, sliceJobs(jobs, accepted));
+            return accepted;
+        }
+    }
+
+    var hint = AISF.init(@truncate(caller_hash), 1);
+    const limit = self.active.value.load(.acquire).limit;
+    const primary = self.primaryCluster(hint.identity, limit);
+    hint.spread = self.activeCount(self.getCluster(primary), limit);
+    accepted = self.submitLocalized(&hint, jobs);
+    if (accepted != jobs.workload.len) accepted += self.submitGlobal(hint.identity, sliceJobs(jobs, accepted));
+    return accepted;
+}
+
+/// Non-blocking socket pair for io pool tests. epoll, kqueue, and IOCP require
+/// non-blocking handles for one-shot operations, while io_uring accepts either.
+fn makePoolTestPair() ![2]i32 {
+    const linux = std.os.linux;
+    var pair: [2]i32 = undefined;
+    if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM, 0, &pair)) != .SUCCESS) {
+        return error.SocketPairFailed;
+    }
+    for (pair) |fd| {
+        const flags_rc = linux.fcntl(fd, linux.F.GETFL, 0);
+        if (linux.errno(flags_rc) != .SUCCESS) return error.FcntlFailed;
+        var flags: linux.O = @bitCast(@as(u32, @intCast(flags_rc)));
+        flags.NONBLOCK = true;
+        const set_rc = linux.fcntl(fd, linux.F.SETFL, @intCast(@as(u32, @bitCast(flags))));
+        if (linux.errno(set_rc) != .SUCCESS) return error.FcntlFailed;
+    }
+    return pair;
+}
+
+/// Trigger one migration directly in pool tests without changing the active
+/// limit or letting the monitor start a retry loop.
+fn postPoolMigrationForTest(pool: *ThreadPool, source_index: u16) !void {
+    const command = try std.heap.page_allocator.create(ThreadCommand);
+    command.* = .{ .func = runMigrateCommand };
+    _ = pool.migrations_pending.fetchAdd(1, .acq_rel);
+    pool.postCommand(source_index, command);
+}
+
+test "hint atomics preserve all fields" {
+    var hint = AISF.init(42, 3);
+    var snapshot = hint.snapshot();
+    snapshot.frustration = 7;
+    hint.set(snapshot);
+    try std.testing.expectEqual(@as(u16, 42), hint.identity);
+    try std.testing.expectEqual(@as(u16, 3), hint.spread);
+    try std.testing.expectEqual(@as(u16, 7), hint.frustration);
+}
+
+test "rendezvous mix is deterministic" {
+    try std.testing.expectEqual(mix(1234), mix(1234));
+    try std.testing.expect(mix(1234) != mix(1235));
+}
+
+fn syntheticThread(cluster: u16, core: u16, thread: u16, capacity: u16) cpu.PhysThreadId {
+    return .{
+        .os_index = 0,
+        .numa = 0,
+        .die = 0,
+        .cluster = cluster,
+        .core = core,
+        .thread = thread,
+        .efficiency_class = if (capacity < cpu.nominal_capacity) 0 else 1,
+        .capacity = capacity,
+    };
+}
+
+test "active prefix prefers high capacity clusters on asymmetric topology" {
+    var threads = [_]cpu.PhysThreadId{
+        syntheticThread(0, 0, 0, 256),
+        syntheticThread(0, 0, 1, 256),
+        syntheticThread(0, 1, 0, 256),
+        syntheticThread(0, 1, 1, 256),
+        syntheticThread(1, 0, 0, 1024),
+        syntheticThread(1, 0, 1, 1024),
+        syntheticThread(1, 1, 0, 1024),
+        syntheticThread(1, 1, 1, 1024),
+    };
+    try sortTopology(std.testing.allocator, &threads, .performance_first, .primaries_first);
+    try std.testing.expectEqual(@as(u16, 1), threads[0].cluster);
+    try std.testing.expectEqual(@as(u16, 1024), threads[0].capacity);
+    try std.testing.expectEqual(@as(u16, 1), threads[3].cluster);
+    try std.testing.expectEqual(@as(u16, 0), threads[4].cluster);
+    // Primaries come before their twins.
+    try std.testing.expectEqual(@as(u16, 0), threads[0].thread);
+    try std.testing.expectEqual(@as(u16, 0), threads[1].thread);
+    try std.testing.expectEqual(@as(u16, 1), threads[2].thread);
+    try std.testing.expectEqual(@as(u16, 0), threads[2].core);
+
+    try sortTopology(std.testing.allocator, &threads, .efficiency_first, .primaries_first);
+    try std.testing.expectEqual(@as(u16, 0), threads[0].cluster);
+    try std.testing.expectEqual(@as(u16, 256), threads[0].capacity);
+}
+
+test "effective load scales with capacity" {
+    try std.testing.expectEqual(@as(u32, 300), effectiveLoad(300, capacityInverse(1024)));
+    try std.testing.expectEqual(@as(u32, 1200), effectiveLoad(300, capacityInverse(256)));
+}
+
+test "affordable count stops at the load budget" {
+    const loads = [_]u16{ 300, 300 };
+    try std.testing.expectEqual(@as(usize, 1), affordableCount(&loads, 510, capacityInverse(1024)));
+}
+
+test "interlaced smt packing" {
+    var threads = [_]cpu.PhysThreadId{
+        syntheticThread(0, 0, 0, 256),
+        syntheticThread(0, 0, 1, 256),
+        syntheticThread(0, 1, 0, 256),
+        syntheticThread(0, 1, 1, 256),
+        syntheticThread(1, 0, 0, 1024),
+        syntheticThread(1, 0, 1, 1024),
+        syntheticThread(1, 1, 0, 1024),
+        syntheticThread(1, 1, 1, 1024),
+    };
+    try sortTopology(std.testing.allocator, &threads, .performance_first, .interlaced);
+    try std.testing.expectEqual(@as(u16, 1), threads[0].cluster);
+    try std.testing.expectEqual(@as(u16, 0), threads[0].core);
+    try std.testing.expectEqual(@as(u16, 0), threads[0].thread);
+    try std.testing.expectEqual(@as(u16, 0), threads[1].core);
+    try std.testing.expectEqual(@as(u16, 1), threads[1].thread);
+    try std.testing.expectEqual(@as(u16, 1), threads[2].core);
+}
+
+test "pool dispatches io completions on a worker" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+
+    const linux = std.os.linux;
+    const pair = makePoolTestPair() catch return error.SkipZigTest;
+    defer {
+        _ = linux.close(pair[0]);
+        _ = linux.close(pair[1]);
+    }
+
+    var config: Options = .{
+        .queue_capacity = 64,
+        .max_threads = 2,
+        .init_threads = 2,
+        .batch_size = 8,
+        .spin_limit = 4,
+    };
+    const pool = try ThreadPool.init(std.testing.allocator, std.testing.io, &config);
+    defer pool.deinit();
+
+    const message = "io-through-pool";
+    const Probe = struct {
+        fd: i32,
+        req: io_request.Request = undefined,
+        buf: [32]u8 = undefined,
+        done: std.atomic.Value(bool) = .init(false),
+        bytes: isize = -1,
+        on_worker: bool = false,
+
+        fn start(ctx: *anyopaque, thread: *Thread) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.req = .{
+                .op = .{ .net_recv = .{ .fd = self.fd, .buffer = &self.buf } },
+                .continuation = io_request.initContinuation(self, onComplete),
+            };
+            thread.ioContext().submit(&self.req);
+        }
+
+        fn onComplete(ctx: *anyopaque, req: *io_request.Request, io: io_request.IoContext) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.bytes = if (req.bytes()) |n| @intCast(n) else -1;
+            self.on_worker = io.worker != null;
+            self.done.store(true, .release);
+        }
+    };
+
+    var probe: Probe = .{ .fd = pair[0] };
+    var workloads = [1]Workload{Workload.init(&probe, Probe.start)};
+    var loads = [1]u16{1};
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        pool.submitUnlocalized(.{ .workload = &workloads, .load = &loads }),
+    );
+
+    _ = linux.write(pair[1], message.ptr, message.len);
+
+    const start_time = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+    while (!probe.done.load(.acquire)) {
+        if (start_time.durationFromNow(std.testing.io).raw.toNanoseconds() > 5 * std.time.ns_per_s) {
+            return error.Timeout;
+        }
+        std.Io.sleep(std.testing.io, .fromMicroseconds(100), .awake) catch {};
+    }
+
+    try std.testing.expectEqual(@as(isize, @intCast(message.len)), probe.bytes);
+    try std.testing.expect(std.mem.eql(u8, probe.buf[0..@intCast(probe.bytes)], message));
+    try std.testing.expect(probe.on_worker);
+}
+
+test "pool teardown cancels outstanding io" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+
+    const linux = std.os.linux;
+    const pair = makePoolTestPair() catch return error.SkipZigTest;
+    defer {
+        _ = linux.close(pair[0]);
+        _ = linux.close(pair[1]);
+    }
+
+    var config: Options = .{
+        .queue_capacity = 64,
+        .max_threads = 1,
+        .init_threads = 1,
+        .batch_size = 8,
+        .spin_limit = 4,
+    };
+    const pool = try ThreadPool.init(std.testing.allocator, std.testing.io, &config);
+
+    const Probe = struct {
+        fd: i32,
+        req: io_request.Request = undefined,
+        buf: [16]u8 = undefined,
+        submitted: std.atomic.Value(bool) = .init(false),
+        done: std.atomic.Value(bool) = .init(false),
+        canceled: bool = false,
+
+        fn start(ctx: *anyopaque, thread: *Thread) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.req = .{
+                .op = .{ .net_recv = .{ .fd = self.fd, .buffer = &self.buf } },
+                .continuation = io_request.initContinuation(self, onComplete),
+            };
+            thread.ioContext().submit(&self.req);
+            self.submitted.store(true, .release);
+        }
+
+        fn onComplete(ctx: *anyopaque, req: *io_request.Request, io: io_request.IoContext) void {
+            _ = io;
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const maybe_error = req.errorOrNull();
+            self.canceled = maybe_error != null and maybe_error.? == error.Canceled;
+            self.done.store(true, .release);
+        }
+    };
+
+    var probe: Probe = .{ .fd = pair[0] };
+    var workloads = [1]Workload{Workload.init(&probe, Probe.start)};
+    var loads = [1]u16{1};
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        pool.submitUnlocalized(.{ .workload = &workloads, .load = &loads }),
+    );
+
+    const start_time = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+    while (!probe.submitted.load(.acquire)) {
+        if (start_time.durationFromNow(std.testing.io).raw.toNanoseconds() > 5 * std.time.ns_per_s) {
+            return error.Timeout;
+        }
+        std.Io.sleep(std.testing.io, .fromMicroseconds(100), .awake) catch {};
+    }
+
+    // Nothing ever arrives on the socket, so teardown has to cancel the recv.
+    pool.deinit();
+
+    try std.testing.expect(probe.done.load(.acquire));
+    try std.testing.expect(probe.canceled);
+}
+
+test "inactive worker hands io completion to an active worker" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+
+    const linux = std.os.linux;
+    const pair = makePoolTestPair() catch return error.SkipZigTest;
+    defer {
+        _ = linux.close(pair[0]);
+        _ = linux.close(pair[1]);
+    }
+
+    var config: Options = .{
+        .queue_capacity = 64,
+        .max_threads = 2,
+        .init_threads = 2,
+        .batch_size = 8,
+        .spin_limit = 4,
+    };
+    const pool = try ThreadPool.init(std.testing.allocator, std.testing.io, &config);
+    defer pool.deinit();
+    if (pool.thread_count < 2) return error.SkipZigTest;
+
+    const Probe = struct {
+        fd: i32,
+        req: io_request.Request = undefined,
+        buf: [32]u8 = undefined,
+        started_on: ?u16 = null,
+        submitted: std.atomic.Value(bool) = .init(false),
+        done: std.atomic.Value(bool) = .init(false),
+        completion_worker: ?u16 = null,
+        bytes: ?usize = null,
+        errored: bool = false,
+
+        fn start(ctx: *anyopaque, thread: *Thread) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.started_on = thread.index;
+            self.req = .{
+                .op = .{ .net_recv = .{ .fd = self.fd, .buffer = &self.buf } },
+                .continuation = io_request.initContinuation(self, onComplete),
+            };
+            thread.ioContext().submit(&self.req);
+            self.submitted.store(true, .release);
+        }
+
+        fn onComplete(ctx: *anyopaque, req: *io_request.Request, io: io_request.IoContext) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const worker: *Thread = @ptrCast(@alignCast(io.worker.?));
+            self.completion_worker = worker.index;
+            self.bytes = req.bytes();
+            self.errored = req.errorOrNull() != null;
+            self.done.store(true, .release);
+        }
+    };
+
+    var probe: Probe = .{ .fd = pair[0] };
+    var workloads = [1]Workload{Workload.init(&probe, Probe.start)};
+    var loads = [1]u16{1};
+    // While both workers are active, we push the start job directly to worker 1.
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        pool.pushOne(1, .{ .workload = &workloads, .load = &loads }),
+    );
+
+    const deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+    while (!probe.submitted.load(.acquire)) {
+        if (deadline.durationFromNow(std.testing.io).raw.toNanoseconds() > 5 * std.time.ns_per_s) return error.Timeout;
+        std.Io.sleep(std.testing.io, .fromMicroseconds(100), .awake) catch {};
+    }
+    try std.testing.expectEqual(@as(?u16, 1), probe.started_on);
+
+    // We retire worker 1 while its recv is outstanding. The completion still
+    // has to be handed to the active set, not run inline on the retired worker.
+    pool.setActiveLimit(1);
+    const message = "handoff";
+    _ = linux.write(pair[1], message.ptr, message.len);
+
+    while (!probe.done.load(.acquire)) {
+        if (deadline.durationFromNow(std.testing.io).raw.toNanoseconds() > 5 * std.time.ns_per_s) return error.Timeout;
+        std.Io.sleep(std.testing.io, .fromMicroseconds(100), .awake) catch {};
+    }
+
+    try std.testing.expectEqual(@as(?u16, 0), probe.completion_worker);
+    try std.testing.expect(!probe.errored);
+    try std.testing.expectEqual(@as(?usize, message.len), probe.bytes);
+    try std.testing.expect(std.mem.eql(u8, probe.buf[0..message.len], message));
+}
+
+test "pool migrates a standing recv before shrinking" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+
+    const linux = std.os.linux;
+    const pair = makePoolTestPair() catch return error.SkipZigTest;
+    defer {
+        _ = linux.close(pair[0]);
+        _ = linux.close(pair[1]);
+    }
+
+    var config: Options = .{
+        .queue_capacity = 64,
+        .max_threads = 2,
+        .init_threads = 2,
+        .batch_size = 8,
+        .spin_limit = 4,
+        .shrink_after_ns = 20 * std.time.ns_per_ms,
+        .shrink_cooldown_ns = 2 * std.time.ns_per_ms,
+        .monitor_interval_ns = 200 * std.time.ns_per_us,
+        .ema_half_life_ns = 2 * std.time.ns_per_ms,
+    };
+    const pool = try ThreadPool.init(std.testing.allocator, std.testing.io, &config);
+    defer pool.deinit();
+    if (pool.thread_count < 2) return error.SkipZigTest;
+    const buffers = pool.buffers orelse return error.SkipZigTest;
+
+    const Probe = struct {
+        sub: RecvSubscription = undefined,
+        fd: i32,
+        buffers: *io_buffer_pool.Pool,
+        started: std.atomic.Value(bool) = .init(false),
+        start_error: ?anyerror = null,
+        data_count: std.atomic.Value(u32) = .init(0),
+        last_worker: std.atomic.Value(i32) = .init(-1),
+        terminal_done: std.atomic.Value(bool) = .init(false),
+        terminal: ?io_recv.Terminal = null,
+        data: [2][32]u8 = undefined,
+        lens: [2]usize = .{ 0, 0 },
+
+        fn start(ctx: *anyopaque, thread: *Thread) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.sub = RecvSubscription.init(self.fd, 0, self.buffers, self, onEvent);
+            io_driver.startRecv(thread.ioContext(), &self.sub) catch |err| {
+                self.start_error = err;
+            };
+            self.started.store(true, .release);
+        }
+
+        fn cancel(ctx: *anyopaque, thread: *Thread) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            io_driver.cancelRecv(thread.ioContext(), &self.sub) catch {};
+        }
+
+        fn onEvent(ctx: *anyopaque, sub: *RecvSubscription, event: RecvEvent, io: io_request.IoContext) void {
+            _ = sub;
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            switch (event) {
+                .data => |lease| {
+                    const index: usize = self.data_count.load(.acquire);
+                    if (index < self.data.len) {
+                        const n = @min(lease.data.len, self.data[index].len);
+                        @memcpy(self.data[index][0..n], lease.data[0..n]);
+                        self.lens[index] = n;
+                    }
+                    if (io.worker) |raw| {
+                        const worker: *Thread = @ptrCast(@alignCast(raw));
+                        self.last_worker.store(worker.index, .release);
+                    }
+                    lease.release(io);
+                    self.data_count.store(@intCast(index + 1), .release);
+                },
+                .terminal => |terminal| {
+                    self.terminal = terminal;
+                    self.terminal_done.store(true, .release);
+                },
+            }
+        }
+    };
+
+    var probe: Probe = .{ .fd = pair[0], .buffers = buffers };
+    var start_workloads = [1]Workload{Workload.init(&probe, Probe.start)};
+    var cancel_workloads = [1]Workload{Workload.init(&probe, Probe.cancel)};
+    var start_loads = [1]u16{1};
+    var cancel_loads = [1]u16{1};
+
+    const deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        pool.pushOne(1, .{ .workload = &start_workloads, .load = &start_loads }),
+    );
+    while (!probe.started.load(.acquire)) {
+        if (deadline.durationFromNow(std.testing.io).raw.toNanoseconds() > 5 * std.time.ns_per_s) return error.Timeout;
+        std.Io.sleep(std.testing.io, .fromMicroseconds(100), .awake) catch {};
+    }
+    try std.testing.expect(probe.start_error == null);
+    _ = linux.write(pair[1], "first".ptr, 5);
+    while (probe.data_count.load(.acquire) < 1) {
+        if (deadline.durationFromNow(std.testing.io).raw.toNanoseconds() > 5 * std.time.ns_per_s) return error.Timeout;
+        std.Io.sleep(std.testing.io, .fromMicroseconds(100), .awake) catch {};
+    }
+    try std.testing.expectEqual(@as(i32, 1), probe.last_worker.load(.acquire));
+
+    // We force the controller limit down. The guard cannot be retired until its
+    // subscription drains and re-arms on worker 0, so the limit stays at two
+    // until the migration completes.
+    pool.setActiveLimit(1);
+    while (pool.activeThreads() != 1) {
+        if (deadline.durationFromNow(std.testing.io).raw.toNanoseconds() > 5 * std.time.ns_per_s) return error.Timeout;
+        std.Io.sleep(std.testing.io, .fromMicroseconds(200), .awake) catch {};
+    }
+
+    _ = linux.write(pair[1], "second".ptr, 6);
+    while (probe.data_count.load(.acquire) < 2) {
+        if (deadline.durationFromNow(std.testing.io).raw.toNanoseconds() > 5 * std.time.ns_per_s) return error.Timeout;
+        std.Io.sleep(std.testing.io, .fromMicroseconds(100), .awake) catch {};
+    }
+    try std.testing.expectEqual(@as(i32, 0), probe.last_worker.load(.acquire));
+    try std.testing.expectEqualStrings("first", probe.data[0][0..probe.lens[0]]);
+    try std.testing.expectEqualStrings("second", probe.data[1][0..probe.lens[1]]);
+
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        pool.pushOne(0, .{ .workload = &cancel_workloads, .load = &cancel_loads }),
+    );
+    while (!probe.terminal_done.load(.acquire)) {
+        if (deadline.durationFromNow(std.testing.io).raw.toNanoseconds() > 5 * std.time.ns_per_s) return error.Timeout;
+        std.Io.sleep(std.testing.io, .fromMicroseconds(100), .awake) catch {};
+    }
+    switch (probe.terminal.?) {
+        .err => |err| try std.testing.expectEqual(error.Canceled, err),
+        .ok => return error.ExpectedCanceled,
+    }
+}
+
+test "pool migrates a standing accept before shrinking" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (!io_driver.capabilities().multishot_accept) return error.SkipZigTest;
+
+    const linux = std.os.linux;
+    const listener_raw = linux.socket(
+        linux.AF.INET,
+        linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC,
+        0,
+    );
+    if (linux.errno(listener_raw) != .SUCCESS) return error.SkipZigTest;
+    const listener: i32 = @intCast(listener_raw);
+    defer _ = linux.close(listener);
+
+    var addr = std.mem.zeroes(linux.sockaddr.in);
+    addr.family = linux.AF.INET;
+    addr.port = 0;
+    addr.addr = std.mem.nativeToBig(u32, 0x7f000001);
+    if (linux.errno(linux.bind(listener, @ptrCast(&addr), @sizeOf(linux.sockaddr.in))) != .SUCCESS) {
+        return error.SkipZigTest;
+    }
+    if (linux.errno(linux.listen(listener, 8)) != .SUCCESS) return error.SkipZigTest;
+    var bound = std.mem.zeroes(linux.sockaddr.in);
+    var bound_len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    if (linux.errno(linux.getsockname(listener, @ptrCast(&bound), &bound_len)) != .SUCCESS) {
+        return error.SkipZigTest;
+    }
+
+    const Client = struct {
+        fn connect(address: *const linux.sockaddr.in) !i32 {
+            const raw = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+            if (linux.errno(raw) != .SUCCESS) return error.SocketFailed;
+            const fd: i32 = @intCast(raw);
+            if (linux.errno(linux.connect(fd, @ptrCast(address), @sizeOf(linux.sockaddr.in))) != .SUCCESS) {
+                _ = linux.close(fd);
+                return error.ConnectFailed;
+            }
+            return fd;
+        }
+    };
+
+    var config: Options = .{
+        .queue_capacity = 64,
+        .max_threads = 2,
+        .init_threads = 2,
+        .batch_size = 8,
+        .spin_limit = 4,
+        .shrink_after_ns = 20 * std.time.ns_per_ms,
+        .shrink_cooldown_ns = 2 * std.time.ns_per_ms,
+        .monitor_interval_ns = 200 * std.time.ns_per_us,
+        .ema_half_life_ns = 2 * std.time.ns_per_ms,
+    };
+    const pool = try ThreadPool.init(std.testing.allocator, std.testing.io, &config);
+    defer pool.deinit();
+    if (pool.thread_count < 2) return error.SkipZigTest;
+
+    const Wait = struct {
+        fn flag(the_flag: *const std.atomic.Value(bool)) !void {
+            const deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+            while (!the_flag.load(.acquire)) {
+                if (deadline.durationFromNow(std.testing.io).raw.toNanoseconds() > 5 * std.time.ns_per_s) return error.Timeout;
+                std.Io.sleep(std.testing.io, .fromMicroseconds(100), .awake) catch {};
+            }
+        }
+
+        fn count(counter: *const std.atomic.Value(u32), target: u32) !void {
+            const deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+            while (counter.load(.acquire) < target) {
+                if (deadline.durationFromNow(std.testing.io).raw.toNanoseconds() > 5 * std.time.ns_per_s) return error.Timeout;
+                std.Io.sleep(std.testing.io, .fromMicroseconds(100), .awake) catch {};
+            }
+        }
+
+        fn active(thread_pool: *ThreadPool, target: u16) !void {
+            const deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+            while (thread_pool.activeThreads() != target) {
+                if (deadline.durationFromNow(std.testing.io).raw.toNanoseconds() > 5 * std.time.ns_per_s) return error.Timeout;
+                std.Io.sleep(std.testing.io, .fromMicroseconds(200), .awake) catch {};
+            }
+        }
+    };
+
+    const Probe = struct {
+        sub: AcceptSubscription = undefined,
+        fd: i32,
+        started: std.atomic.Value(bool) = .init(false),
+        start_error: ?anyerror = null,
+        accepted_count: std.atomic.Value(u32) = .init(0),
+        last_worker: std.atomic.Value(i32) = .init(-1),
+        terminal_done: std.atomic.Value(bool) = .init(false),
+        terminal: ?io_accept.Terminal = null,
+
+        fn start(ctx: *anyopaque, thread: *Thread) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.sub = AcceptSubscription.init(self.fd, self, onEvent);
+            io_driver.startAccept(thread.ioContext(), &self.sub) catch |err| {
+                self.start_error = err;
+            };
+            self.started.store(true, .release);
+        }
+
+        fn cancel(ctx: *anyopaque, thread: *Thread) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            io_driver.cancelAccept(thread.ioContext(), &self.sub) catch {};
+        }
+
+        fn onEvent(ctx: *anyopaque, sub: *AcceptSubscription, event: AcceptEvent, io: io_request.IoContext) void {
+            _ = sub;
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            switch (event) {
+                .accepted => |handle| {
+                    if (io.worker) |raw| {
+                        const worker: *Thread = @ptrCast(@alignCast(raw));
+                        self.last_worker.store(worker.index, .release);
+                    }
+                    _ = linux.close(@intCast(handle));
+                    _ = self.accepted_count.fetchAdd(1, .acq_rel);
+                },
+                .terminal => |terminal| {
+                    self.terminal = terminal;
+                    self.terminal_done.store(true, .release);
+                },
+            }
+        }
+    };
+
+    var probe: Probe = .{ .fd = listener };
+    var start_workloads = [1]Workload{Workload.init(&probe, Probe.start)};
+    var cancel_workloads = [1]Workload{Workload.init(&probe, Probe.cancel)};
+    var start_loads = [1]u16{1};
+    var cancel_loads = [1]u16{1};
+
+    var clients: [2]i32 = .{ -1, -1 };
+    defer for (&clients) |*client| {
+        if (client.* >= 0) _ = linux.close(client.*);
+    };
+
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        pool.pushOne(1, .{ .workload = &start_workloads, .load = &start_loads }),
+    );
+    try Wait.flag(&probe.started);
+    try std.testing.expect(probe.start_error == null);
+
+    clients[0] = try Client.connect(&bound);
+    try Wait.count(&probe.accepted_count, 1);
+    try std.testing.expectEqual(@as(i32, 1), probe.last_worker.load(.acquire));
+
+    // We force the controller limit down. The guard cannot be retired until its
+    // accept subscription drains and re-arms on worker 0.
+    pool.setActiveLimit(1);
+    try Wait.active(pool, 1);
+
+    clients[1] = try Client.connect(&bound);
+    try Wait.count(&probe.accepted_count, 2);
+    try std.testing.expectEqual(@as(i32, 0), probe.last_worker.load(.acquire));
+
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        pool.pushOne(0, .{ .workload = &cancel_workloads, .load = &cancel_loads }),
+    );
+    try Wait.flag(&probe.terminal_done);
+    switch (probe.terminal.?) {
+        .err => |err| try std.testing.expectEqual(error.Canceled, err),
+        .ok => return error.ExpectedCanceled,
+    }
+}
+
+test "cancel wins around standing accept migration" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (!io_driver.capabilities().multishot_accept) return error.SkipZigTest;
+
+    const linux = std.os.linux;
+    const listener_raw = linux.socket(
+        linux.AF.INET,
+        linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC,
+        0,
+    );
+    if (linux.errno(listener_raw) != .SUCCESS) return error.SkipZigTest;
+    const listener: i32 = @intCast(listener_raw);
+    defer _ = linux.close(listener);
+
+    var addr = std.mem.zeroes(linux.sockaddr.in);
+    addr.family = linux.AF.INET;
+    addr.port = 0;
+    addr.addr = std.mem.nativeToBig(u32, 0x7f000001);
+    if (linux.errno(linux.bind(listener, @ptrCast(&addr), @sizeOf(linux.sockaddr.in))) != .SUCCESS) {
+        return error.SkipZigTest;
+    }
+    if (linux.errno(linux.listen(listener, 8)) != .SUCCESS) return error.SkipZigTest;
+    var bound = std.mem.zeroes(linux.sockaddr.in);
+    var bound_len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    if (linux.errno(linux.getsockname(listener, @ptrCast(&bound), &bound_len)) != .SUCCESS) {
+        return error.SkipZigTest;
+    }
+
+    const Client = struct {
+        fn connect(address: *const linux.sockaddr.in) !i32 {
+            const raw = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+            if (linux.errno(raw) != .SUCCESS) return error.SocketFailed;
+            const fd: i32 = @intCast(raw);
+            if (linux.errno(linux.connect(fd, @ptrCast(address), @sizeOf(linux.sockaddr.in))) != .SUCCESS) {
+                _ = linux.close(fd);
+                return error.ConnectFailed;
+            }
+            return fd;
+        }
+    };
+
+    var config: Options = .{
+        .queue_capacity = 64,
+        .max_threads = 2,
+        .init_threads = 2,
+        .batch_size = 8,
+        .spin_limit = 4,
+        .shrink_after_ns = 2 * std.time.ns_per_ms,
+        .shrink_cooldown_ns = 500 * std.time.ns_per_us,
+        .monitor_interval_ns = 100 * std.time.ns_per_us,
+        .ema_half_life_ns = 2 * std.time.ns_per_ms,
+    };
+    const pool = try ThreadPool.init(std.testing.allocator, std.testing.io, &config);
+    defer pool.deinit();
+    if (pool.thread_count < 2) return error.SkipZigTest;
+
+    const Wait = struct {
+        fn active(thread_pool: *ThreadPool, target: u16) !void {
+            const deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+            while (thread_pool.activeThreads() != target) {
+                if (deadline.durationFromNow(std.testing.io).raw.toNanoseconds() > 5 * std.time.ns_per_s) return error.Timeout;
+                std.Io.sleep(std.testing.io, .fromMicroseconds(100), .awake) catch {};
+            }
+        }
+
+        fn count(counter: *const std.atomic.Value(u32), target: u32) !void {
+            const deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+            while (counter.load(.acquire) < target) {
+                if (deadline.durationFromNow(std.testing.io).raw.toNanoseconds() > 5 * std.time.ns_per_s) return error.Timeout;
+                std.Io.sleep(std.testing.io, .fromMicroseconds(100), .awake) catch {};
+            }
+        }
+
+        fn flag(the_flag: *const std.atomic.Value(bool)) !void {
+            const deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+            while (!the_flag.load(.acquire)) {
+                if (deadline.durationFromNow(std.testing.io).raw.toNanoseconds() > 5 * std.time.ns_per_s) return error.Timeout;
+                std.Io.sleep(std.testing.io, .fromMicroseconds(100), .awake) catch {};
+            }
+        }
+
+        fn migrationStarted(thread_pool: *ThreadPool) !void {
+            const deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+            while (thread_pool.migrations_pending.load(.acquire) == 0 and thread_pool.activeThreads() != 1) {
+                if (deadline.durationFromNow(std.testing.io).raw.toNanoseconds() > 5 * std.time.ns_per_s) return error.Timeout;
+                std.Io.sleep(std.testing.io, .fromMicroseconds(100), .awake) catch {};
+            }
+        }
+    };
+
+    const Probe = struct {
+        sub: AcceptSubscription = undefined,
+        fd: i32,
+        started: std.atomic.Value(bool) = .init(false),
+        start_error: ?anyerror = null,
+        accepted_count: std.atomic.Value(u32) = .init(0),
+        terminal_done: std.atomic.Value(bool) = .init(false),
+        terminal: ?io_accept.Terminal = null,
+
+        fn start(ctx: *anyopaque, thread: *Thread) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.sub = AcceptSubscription.init(self.fd, self, onEvent);
+            io_driver.startAccept(thread.ioContext(), &self.sub) catch |err| {
+                self.start_error = err;
+            };
+            self.started.store(true, .release);
+        }
+
+        fn cancel(ctx: *anyopaque, thread: *Thread) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            io_driver.cancelAccept(thread.ioContext(), &self.sub) catch {};
+        }
+
+        fn onEvent(ctx: *anyopaque, sub: *AcceptSubscription, event: AcceptEvent, io: io_request.IoContext) void {
+            _ = sub;
+            _ = io;
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            switch (event) {
+                .accepted => |handle| {
+                    _ = linux.close(@intCast(handle));
+                    _ = self.accepted_count.fetchAdd(1, .acq_rel);
+                },
+                .terminal => |terminal| {
+                    self.terminal = terminal;
+                    self.terminal_done.store(true, .release);
+                },
+            }
+        }
+    };
+
+    var round: usize = 0;
+    while (round < 16) : (round += 1) {
+        pool.setActiveLimit(2);
+        try Wait.active(pool, 2);
+
+        var probe: Probe = .{ .fd = listener };
+        var start_workloads = [1]Workload{Workload.init(&probe, Probe.start)};
+        var cancel_workloads = [1]Workload{Workload.init(&probe, Probe.cancel)};
+        var start_loads = [1]u16{1};
+        var cancel_loads = [1]u16{1};
+
+        try std.testing.expectEqual(
+            @as(usize, 1),
+            pool.pushOne(1, .{ .workload = &start_workloads, .load = &start_loads }),
+        );
+        try Wait.flag(&probe.started);
+        try std.testing.expect(probe.start_error == null);
+
+        const client = try Client.connect(&bound);
+        defer _ = linux.close(client);
+        try Wait.count(&probe.accepted_count, 1);
+
+        pool.setActiveLimit(1);
+        try Wait.migrationStarted(pool);
+        try std.testing.expectEqual(
+            @as(usize, 1),
+            pool.pushOne(0, .{ .workload = &cancel_workloads, .load = &cancel_loads }),
+        );
+        try Wait.flag(&probe.terminal_done);
+        switch (probe.terminal.?) {
+            .err => |err| try std.testing.expectEqual(error.Canceled, err),
+            .ok => return error.ExpectedCanceled,
+        }
+        try Wait.active(pool, 1);
+    }
+}
+
+test "cancel wins around standing recv migration" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (!io_driver.capabilities().subscription_migration) return error.SkipZigTest;
+
+    const linux = std.os.linux;
+    const pair = makePoolTestPair() catch return error.SkipZigTest;
+    defer {
+        _ = linux.close(pair[0]);
+        _ = linux.close(pair[1]);
+    }
+
+    var config: Options = .{
+        .queue_capacity = 64,
+        .max_threads = 2,
+        .init_threads = 2,
+        .batch_size = 8,
+        .spin_limit = 4,
+        .shrink_after_ns = 2 * std.time.ns_per_ms,
+        .shrink_cooldown_ns = 500 * std.time.ns_per_us,
+        .monitor_interval_ns = 100 * std.time.ns_per_us,
+        .ema_half_life_ns = 2 * std.time.ns_per_ms,
+    };
+    const pool = try ThreadPool.init(std.testing.allocator, std.testing.io, &config);
+    defer pool.deinit();
+    if (pool.thread_count < 2) return error.SkipZigTest;
+    const buffers = pool.buffers orelse return error.SkipZigTest;
+
+    const Wait = struct {
+        fn active(thread_pool: *ThreadPool, target: u16) !void {
+            const deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+            while (thread_pool.activeThreads() != target) {
+                if (deadline.durationFromNow(std.testing.io).raw.toNanoseconds() > 5 * std.time.ns_per_s) return error.Timeout;
+                std.Io.sleep(std.testing.io, .fromMicroseconds(100), .awake) catch {};
+            }
+        }
+
+        fn flag(the_flag: *const std.atomic.Value(bool)) !void {
+            const deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+            while (!the_flag.load(.acquire)) {
+                if (deadline.durationFromNow(std.testing.io).raw.toNanoseconds() > 5 * std.time.ns_per_s) return error.Timeout;
+                std.Io.sleep(std.testing.io, .fromMicroseconds(100), .awake) catch {};
+            }
+        }
+
+        fn migrationStarted(thread_pool: *ThreadPool) !void {
+            const deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+            while (thread_pool.migrations_pending.load(.acquire) == 0 and thread_pool.activeThreads() != 1) {
+                if (deadline.durationFromNow(std.testing.io).raw.toNanoseconds() > 5 * std.time.ns_per_s) return error.Timeout;
+                std.Io.sleep(std.testing.io, .fromMicroseconds(100), .awake) catch {};
+            }
+        }
+
+        fn quiet(thread_pool: *ThreadPool) !void {
+            const deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+            while (thread_pool.migrations_pending.load(.acquire) != 0 or
+                thread_pool.getThread(0).driver.recvSubscriptionCount() != 0 or
+                thread_pool.getThread(1).driver.recvSubscriptionCount() != 0)
+            {
+                if (deadline.durationFromNow(std.testing.io).raw.toNanoseconds() > 5 * std.time.ns_per_s) return error.Timeout;
+                std.Io.sleep(std.testing.io, .fromMicroseconds(100), .awake) catch {};
+            }
+        }
+    };
+
+    const Probe = struct {
+        sub: RecvSubscription = undefined,
+        fd: i32,
+        buffers: *io_buffer_pool.Pool,
+        started: std.atomic.Value(bool) = .init(false),
+        start_error: ?anyerror = null,
+        terminal_done: std.atomic.Value(bool) = .init(false),
+        terminal: ?io_recv.Terminal = null,
+
+        fn start(ctx: *anyopaque, thread: *Thread) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.sub = RecvSubscription.init(self.fd, 0, self.buffers, self, onEvent);
+            io_driver.startRecv(thread.ioContext(), &self.sub) catch |err| {
+                self.start_error = err;
+            };
+            self.started.store(true, .release);
+        }
+
+        fn cancel(ctx: *anyopaque, thread: *Thread) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            io_driver.cancelRecv(thread.ioContext(), &self.sub) catch {};
+        }
+
+        fn onEvent(ctx: *anyopaque, sub: *RecvSubscription, event: RecvEvent, io: io_request.IoContext) void {
+            _ = sub;
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            switch (event) {
+                .data => |lease| lease.release(io),
+                .terminal => |terminal| {
+                    self.terminal = terminal;
+                    self.terminal_done.store(true, .release);
+                },
+            }
+        }
+    };
+
+    var round: usize = 0;
+    while (round < 16) : (round += 1) {
+        pool.setActiveLimit(2);
+        try Wait.active(pool, 2);
+
+        var probe: Probe = .{ .fd = pair[0], .buffers = buffers };
+        var start_workloads = [1]Workload{Workload.init(&probe, Probe.start)};
+        var cancel_workloads = [1]Workload{Workload.init(&probe, Probe.cancel)};
+        var start_loads = [1]u16{1};
+        var cancel_loads = [1]u16{1};
+
+        try std.testing.expectEqual(
+            @as(usize, 1),
+            pool.pushOne(1, .{ .workload = &start_workloads, .load = &start_loads }),
+        );
+        try Wait.flag(&probe.started);
+        try std.testing.expect(probe.start_error == null);
+
+        pool.setActiveLimit(1);
+        try Wait.migrationStarted(pool);
+        try std.testing.expectEqual(
+            @as(usize, 1),
+            pool.pushOne(0, .{ .workload = &cancel_workloads, .load = &cancel_loads }),
+        );
+        try Wait.flag(&probe.terminal_done);
+        switch (probe.terminal.?) {
+            .err => |err| try std.testing.expectEqual(error.Canceled, err),
+            .ok => return error.ExpectedCanceled,
+        }
+        try Wait.quiet(pool);
+        try Wait.active(pool, 1);
+    }
+}
+
+test "pool uses configured buffer tiers" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (!io_driver.capabilities().pbuf_ring) return error.SkipZigTest;
+
+    const custom_tiers = [_]io_buffer_pool.TierConfig{
+        .{ .slab_size = 256, .slab_count = 8, .group_entries = 4 },
+        .{ .slab_size = 1024, .slab_count = 4, .group_entries = 2 },
+    };
+    var config: Options = .{
+        .queue_capacity = 64,
+        .max_threads = 1,
+        .init_threads = 1,
+        .batch_size = 8,
+        .buffer_tiers = &custom_tiers,
+    };
+    const pool = try ThreadPool.init(std.testing.allocator, std.testing.io, &config);
+    defer pool.deinit();
+
+    const buffers = pool.buffers orelse return error.SkipZigTest;
+    try std.testing.expectEqual(@as(usize, 2), buffers.tierCount());
+    try std.testing.expectEqual(@as(u32, 256), buffers.tier(0).slab_size);
+    try std.testing.expectEqual(@as(u32, 1024), buffers.tier(1).slab_size);
+    try std.testing.expectEqual(@as(u16, 4), buffers.tier(0).group_entries);
+    try std.testing.expectEqual(@as(u16, 2), buffers.tier(1).group_entries);
+    try std.testing.expectEqual(@as(usize, 256), buffers.slice(0, 0).len);
+    try std.testing.expectEqual(@as(usize, 1024), buffers.slice(1, 0).len);
+}
+
+test "pool migrates to a non-monitor active worker" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (!io_driver.capabilities().multishot_accept) return error.SkipZigTest;
+
+    const linux = std.os.linux;
+    const listener_raw = linux.socket(
+        linux.AF.INET,
+        linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC,
+        0,
+    );
+    if (linux.errno(listener_raw) != .SUCCESS) return error.SkipZigTest;
+    const listener: i32 = @intCast(listener_raw);
+    defer _ = linux.close(listener);
+
+    var addr = std.mem.zeroes(linux.sockaddr.in);
+    addr.family = linux.AF.INET;
+    addr.port = 0;
+    addr.addr = std.mem.nativeToBig(u32, 0x7f000001);
+    if (linux.errno(linux.bind(listener, @ptrCast(&addr), @sizeOf(linux.sockaddr.in))) != .SUCCESS) {
+        return error.SkipZigTest;
+    }
+    if (linux.errno(linux.listen(listener, 8)) != .SUCCESS) return error.SkipZigTest;
+    var bound = std.mem.zeroes(linux.sockaddr.in);
+    var bound_len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    if (linux.errno(linux.getsockname(listener, @ptrCast(&bound), &bound_len)) != .SUCCESS) {
+        return error.SkipZigTest;
+    }
+
+    const Client = struct {
+        fn connect(address: *const linux.sockaddr.in) !i32 {
+            const raw = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+            if (linux.errno(raw) != .SUCCESS) return error.SocketFailed;
+            const fd: i32 = @intCast(raw);
+            if (linux.errno(linux.connect(fd, @ptrCast(address), @sizeOf(linux.sockaddr.in))) != .SUCCESS) {
+                _ = linux.close(fd);
+                return error.ConnectFailed;
+            }
+            return fd;
+        }
+    };
+
+    var config: Options = .{
+        .queue_capacity = 64,
+        .max_threads = 3,
+        .init_threads = 3,
+        .batch_size = 8,
+        .spin_limit = 4,
+        .shrink_after_ns = 20 * std.time.ns_per_ms,
+        .shrink_cooldown_ns = 2 * std.time.ns_per_ms,
+        .monitor_interval_ns = 200 * std.time.ns_per_us,
+        .ema_half_life_ns = 2 * std.time.ns_per_ms,
+    };
+    const pool = try ThreadPool.init(std.testing.allocator, std.testing.io, &config);
+    defer pool.deinit();
+    if (pool.thread_count < 3) return error.SkipZigTest;
+
+    const Wait = struct {
+        fn flag(the_flag: *const std.atomic.Value(bool)) !void {
+            const deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+            while (!the_flag.load(.acquire)) {
+                if (deadline.durationFromNow(std.testing.io).raw.toNanoseconds() > 5 * std.time.ns_per_s) return error.Timeout;
+                std.Io.sleep(std.testing.io, .fromMicroseconds(100), .awake) catch {};
+            }
+        }
+
+        fn count(counter: *const std.atomic.Value(u32), target: u32) !void {
+            const deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+            while (counter.load(.acquire) < target) {
+                if (deadline.durationFromNow(std.testing.io).raw.toNanoseconds() > 5 * std.time.ns_per_s) return error.Timeout;
+                std.Io.sleep(std.testing.io, .fromMicroseconds(100), .awake) catch {};
+            }
+        }
+
+        fn active(thread_pool: *ThreadPool, target: u16) !void {
+            const deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+            while (thread_pool.activeThreads() != target) {
+                if (deadline.durationFromNow(std.testing.io).raw.toNanoseconds() > 5 * std.time.ns_per_s) return error.Timeout;
+                std.Io.sleep(std.testing.io, .fromMicroseconds(200), .awake) catch {};
+            }
+        }
+    };
+
+    const Probe = struct {
+        sub: AcceptSubscription = undefined,
+        fd: i32,
+        started: std.atomic.Value(bool) = .init(false),
+        start_error: ?anyerror = null,
+        accepted_count: std.atomic.Value(u32) = .init(0),
+        last_worker: std.atomic.Value(i32) = .init(-1),
+        terminal_done: std.atomic.Value(bool) = .init(false),
+        terminal: ?io_accept.Terminal = null,
+
+        fn start(ctx: *anyopaque, thread: *Thread) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.sub = AcceptSubscription.init(self.fd, self, onEvent);
+            io_driver.startAccept(thread.ioContext(), &self.sub) catch |err| {
+                self.start_error = err;
+            };
+            self.started.store(true, .release);
+        }
+
+        fn cancel(ctx: *anyopaque, thread: *Thread) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            io_driver.cancelAccept(thread.ioContext(), &self.sub) catch {};
+        }
+
+        fn onEvent(ctx: *anyopaque, sub: *AcceptSubscription, event: AcceptEvent, io: io_request.IoContext) void {
+            _ = sub;
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            switch (event) {
+                .accepted => |handle| {
+                    if (io.worker) |raw| {
+                        const worker: *Thread = @ptrCast(@alignCast(raw));
+                        self.last_worker.store(worker.index, .release);
+                    }
+                    _ = linux.close(@intCast(handle));
+                    _ = self.accepted_count.fetchAdd(1, .acq_rel);
+                },
+                .terminal => |terminal| {
+                    self.terminal = terminal;
+                    self.terminal_done.store(true, .release);
+                },
+            }
+        }
+    };
+
+    pool.setActiveLimit(3);
+    try Wait.active(pool, 3);
+
+    var probe: Probe = .{ .fd = listener };
+    var start_workloads = [1]Workload{Workload.init(&probe, Probe.start)};
+    var cancel_workloads = [1]Workload{Workload.init(&probe, Probe.cancel)};
+    var start_loads = [1]u16{1};
+    var cancel_loads = [1]u16{1};
+
+    var clients: [2]i32 = .{ -1, -1 };
+    defer for (&clients) |*client| {
+        if (client.* >= 0) _ = linux.close(client.*);
+    };
+
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        pool.pushOne(2, .{ .workload = &start_workloads, .load = &start_loads }),
+    );
+    try Wait.flag(&probe.started);
+    try std.testing.expect(probe.start_error == null);
+
+    clients[0] = try Client.connect(&bound);
+    try Wait.count(&probe.accepted_count, 1);
+    try std.testing.expectEqual(@as(i32, 2), probe.last_worker.load(.acquire));
+
+    // We retire worker 2 while the subscription is standing. Workers 1 and 0
+    // are both active and idle, and the tie rule picks the higher index, so the
+    // target is worker 1 rather than monitor worker 0.
+    pool.setActiveLimit(2);
+    try Wait.active(pool, 2);
+
+    clients[1] = try Client.connect(&bound);
+    try Wait.count(&probe.accepted_count, 2);
+    try std.testing.expectEqual(@as(i32, 1), probe.last_worker.load(.acquire));
+
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        pool.pushOne(0, .{ .workload = &cancel_workloads, .load = &cancel_loads }),
+    );
+    try Wait.flag(&probe.terminal_done);
+    switch (probe.terminal.?) {
+        .err => |err| try std.testing.expectEqual(error.Canceled, err),
+        .ok => return error.ExpectedCanceled,
+    }
+}
+
+test "pool hands a busy recv target back to its source" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (!io_driver.capabilities().subscription_migration) return error.SkipZigTest;
+
+    const linux = std.os.linux;
+    const pair = makePoolTestPair() catch return error.SkipZigTest;
+    defer {
+        _ = linux.close(pair[0]);
+        _ = linux.close(pair[1]);
+    }
+
+    var config: Options = .{
+        .queue_capacity = 64,
+        .max_threads = 2,
+        .init_threads = 2,
+        .batch_size = 8,
+        .spin_limit = 4,
+    };
+    const pool = try ThreadPool.init(std.testing.allocator, std.testing.io, &config);
+    defer pool.deinit();
+    if (pool.thread_count < 2) return error.SkipZigTest;
+    const buffers = pool.buffers orelse return error.SkipZigTest;
+    // We pin both workers active, so only the explicit migration commands
+    // below can move the subscription.
+    pool.setActiveLimit(2);
+    defer test_hooks.arm_recv_busy.store(false, .release);
+
+    const Wait = struct {
+        fn flag(the_flag: *const std.atomic.Value(bool)) !void {
+            const deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+            while (!the_flag.load(.acquire)) {
+                if (deadline.durationFromNow(std.testing.io).raw.toNanoseconds() > 5 * std.time.ns_per_s) return error.Timeout;
+                std.Io.sleep(std.testing.io, .fromMicroseconds(100), .awake) catch {};
+            }
+        }
+
+        fn count(counter: *const std.atomic.Value(u32), target: u32) !void {
+            const deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+            while (counter.load(.acquire) < target) {
+                if (deadline.durationFromNow(std.testing.io).raw.toNanoseconds() > 5 * std.time.ns_per_s) return error.Timeout;
+                std.Io.sleep(std.testing.io, .fromMicroseconds(100), .awake) catch {};
+            }
+        }
+
+        fn handback(thread_pool: *ThreadPool) !void {
+            const deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+            while (test_hooks.arm_recv_busy.load(.acquire) or
+                thread_pool.migrations_pending.load(.acquire) != 0 or
+                thread_pool.getThread(1).driver.recvSubscriptionCount() != 1 or
+                thread_pool.getThread(0).driver.recvSubscriptionCount() != 0)
+            {
+                if (deadline.durationFromNow(std.testing.io).raw.toNanoseconds() > 5 * std.time.ns_per_s) return error.Timeout;
+                std.Io.sleep(std.testing.io, .fromMicroseconds(100), .awake) catch {};
+            }
+        }
+
+        fn moved(thread_pool: *ThreadPool) !void {
+            const deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+            while (thread_pool.migrations_pending.load(.acquire) != 0 or
+                thread_pool.getThread(1).driver.recvSubscriptionCount() != 0 or
+                thread_pool.getThread(0).driver.recvSubscriptionCount() != 1)
+            {
+                if (deadline.durationFromNow(std.testing.io).raw.toNanoseconds() > 5 * std.time.ns_per_s) return error.Timeout;
+                std.Io.sleep(std.testing.io, .fromMicroseconds(100), .awake) catch {};
+            }
+        }
+    };
+
+    const Probe = struct {
+        sub: RecvSubscription = undefined,
+        fd: i32,
+        buffers: *io_buffer_pool.Pool,
+        started: std.atomic.Value(bool) = .init(false),
+        start_error: ?anyerror = null,
+        data_count: std.atomic.Value(u32) = .init(0),
+        last_worker: std.atomic.Value(i32) = .init(-1),
+        terminal_done: std.atomic.Value(bool) = .init(false),
+        terminal: ?io_recv.Terminal = null,
+        data: [2][32]u8 = undefined,
+        lens: [2]usize = .{ 0, 0 },
+
+        fn start(ctx: *anyopaque, thread: *Thread) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.sub = RecvSubscription.init(self.fd, 0, self.buffers, self, onEvent);
+            io_driver.startRecv(thread.ioContext(), &self.sub) catch |err| {
+                self.start_error = err;
+            };
+            self.started.store(true, .release);
+        }
+
+        fn cancel(ctx: *anyopaque, thread: *Thread) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            io_driver.cancelRecv(thread.ioContext(), &self.sub) catch {};
+        }
+
+        fn onEvent(ctx: *anyopaque, sub: *RecvSubscription, event: RecvEvent, io: io_request.IoContext) void {
+            _ = sub;
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            switch (event) {
+                .data => |lease| {
+                    const index: usize = self.data_count.load(.acquire);
+                    if (index < self.data.len) {
+                        const n = @min(lease.data.len, self.data[index].len);
+                        @memcpy(self.data[index][0..n], lease.data[0..n]);
+                        self.lens[index] = n;
+                    }
+                    if (io.worker) |raw| {
+                        const worker: *Thread = @ptrCast(@alignCast(raw));
+                        self.last_worker.store(worker.index, .release);
+                    }
+                    lease.release(io);
+                    self.data_count.store(@intCast(index + 1), .release);
+                },
+                .terminal => |terminal| {
+                    self.terminal = terminal;
+                    self.terminal_done.store(true, .release);
+                },
+            }
+        }
+    };
+
+    var probe: Probe = .{ .fd = pair[0], .buffers = buffers };
+    var start_workloads = [1]Workload{Workload.init(&probe, Probe.start)};
+    var cancel_workloads = [1]Workload{Workload.init(&probe, Probe.cancel)};
+    var start_loads = [1]u16{1};
+    var cancel_loads = [1]u16{1};
+
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        pool.pushOne(1, .{ .workload = &start_workloads, .load = &start_loads }),
+    );
+    try Wait.flag(&probe.started);
+    try std.testing.expect(probe.start_error == null);
+
+    test_hooks.arm_recv_busy.store(true, .release);
+    try postPoolMigrationForTest(pool, 1);
+    try Wait.handback(pool);
+    try std.testing.expect(!probe.terminal_done.load(.acquire));
+
+    _ = linux.write(pair[1], "source".ptr, "source".len);
+    try Wait.count(&probe.data_count, 1);
+    try std.testing.expectEqual(@as(i32, 1), probe.last_worker.load(.acquire));
+    try std.testing.expectEqualStrings("source", probe.data[0][0..probe.lens[0]]);
+    try std.testing.expect(!probe.terminal_done.load(.acquire));
+
+    // A later attempt moves the subscription normally after the busy handoff.
+    try postPoolMigrationForTest(pool, 1);
+    try Wait.moved(pool);
+    _ = linux.write(pair[1], "target".ptr, "target".len);
+    try Wait.count(&probe.data_count, 2);
+    try std.testing.expectEqual(@as(i32, 0), probe.last_worker.load(.acquire));
+    try std.testing.expectEqualStrings("target", probe.data[1][0..probe.lens[1]]);
+
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        pool.pushOne(0, .{ .workload = &cancel_workloads, .load = &cancel_loads }),
+    );
+    try Wait.flag(&probe.terminal_done);
+    switch (probe.terminal.?) {
+        .err => |err| try std.testing.expectEqual(error.Canceled, err),
+        .ok => return error.ExpectedCanceled,
+    }
+}
+
+test "pool hands a busy accept target back to its source" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (!io_driver.capabilities().subscription_migration) return error.SkipZigTest;
+    if (!io_driver.capabilities().multishot_accept) return error.SkipZigTest;
+
+    const linux = std.os.linux;
+    const listener_raw = linux.socket(
+        linux.AF.INET,
+        linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC,
+        0,
+    );
+    if (linux.errno(listener_raw) != .SUCCESS) return error.SkipZigTest;
+    const listener: i32 = @intCast(listener_raw);
+    defer _ = linux.close(listener);
+
+    var addr = std.mem.zeroes(linux.sockaddr.in);
+    addr.family = linux.AF.INET;
+    addr.port = 0;
+    addr.addr = std.mem.nativeToBig(u32, 0x7f000001);
+    if (linux.errno(linux.bind(listener, @ptrCast(&addr), @sizeOf(linux.sockaddr.in))) != .SUCCESS) {
+        return error.SkipZigTest;
+    }
+    if (linux.errno(linux.listen(listener, 8)) != .SUCCESS) return error.SkipZigTest;
+    var bound = std.mem.zeroes(linux.sockaddr.in);
+    var bound_len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    if (linux.errno(linux.getsockname(listener, @ptrCast(&bound), &bound_len)) != .SUCCESS) {
+        return error.SkipZigTest;
+    }
+
+    const Client = struct {
+        fn connect(address: *const linux.sockaddr.in) !i32 {
+            const raw = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+            if (linux.errno(raw) != .SUCCESS) return error.SocketFailed;
+            const fd: i32 = @intCast(raw);
+            if (linux.errno(linux.connect(fd, @ptrCast(address), @sizeOf(linux.sockaddr.in))) != .SUCCESS) {
+                _ = linux.close(fd);
+                return error.ConnectFailed;
+            }
+            return fd;
+        }
+    };
+
+    var config: Options = .{
+        .queue_capacity = 64,
+        .max_threads = 2,
+        .init_threads = 2,
+        .batch_size = 8,
+        .spin_limit = 4,
+    };
+    const pool = try ThreadPool.init(std.testing.allocator, std.testing.io, &config);
+    defer pool.deinit();
+    if (pool.thread_count < 2) return error.SkipZigTest;
+    // We pin both workers active, so only the explicit migration commands
+    // below can move the subscription.
+    pool.setActiveLimit(2);
+    defer test_hooks.arm_accept_busy.store(false, .release);
+
+    const Wait = struct {
+        fn flag(the_flag: *const std.atomic.Value(bool)) !void {
+            const deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+            while (!the_flag.load(.acquire)) {
+                if (deadline.durationFromNow(std.testing.io).raw.toNanoseconds() > 5 * std.time.ns_per_s) return error.Timeout;
+                std.Io.sleep(std.testing.io, .fromMicroseconds(100), .awake) catch {};
+            }
+        }
+
+        fn count(counter: *const std.atomic.Value(u32), target: u32) !void {
+            const deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+            while (counter.load(.acquire) < target) {
+                if (deadline.durationFromNow(std.testing.io).raw.toNanoseconds() > 5 * std.time.ns_per_s) return error.Timeout;
+                std.Io.sleep(std.testing.io, .fromMicroseconds(100), .awake) catch {};
+            }
+        }
+
+        fn handback(thread_pool: *ThreadPool) !void {
+            const deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+            while (test_hooks.arm_accept_busy.load(.acquire) or
+                thread_pool.migrations_pending.load(.acquire) != 0 or
+                thread_pool.getThread(1).driver.acceptSubscriptionCount() != 1 or
+                thread_pool.getThread(0).driver.acceptSubscriptionCount() != 0)
+            {
+                if (deadline.durationFromNow(std.testing.io).raw.toNanoseconds() > 5 * std.time.ns_per_s) return error.Timeout;
+                std.Io.sleep(std.testing.io, .fromMicroseconds(100), .awake) catch {};
+            }
+        }
+
+        fn moved(thread_pool: *ThreadPool) !void {
+            const deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+            while (thread_pool.migrations_pending.load(.acquire) != 0 or
+                thread_pool.getThread(1).driver.acceptSubscriptionCount() != 0 or
+                thread_pool.getThread(0).driver.acceptSubscriptionCount() != 1)
+            {
+                if (deadline.durationFromNow(std.testing.io).raw.toNanoseconds() > 5 * std.time.ns_per_s) return error.Timeout;
+                std.Io.sleep(std.testing.io, .fromMicroseconds(100), .awake) catch {};
+            }
+        }
+    };
+
+    const Probe = struct {
+        sub: AcceptSubscription = undefined,
+        fd: i32,
+        started: std.atomic.Value(bool) = .init(false),
+        start_error: ?anyerror = null,
+        accepted_count: std.atomic.Value(u32) = .init(0),
+        last_worker: std.atomic.Value(i32) = .init(-1),
+        terminal_done: std.atomic.Value(bool) = .init(false),
+        terminal: ?io_accept.Terminal = null,
+
+        fn start(ctx: *anyopaque, thread: *Thread) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.sub = AcceptSubscription.init(self.fd, self, onEvent);
+            io_driver.startAccept(thread.ioContext(), &self.sub) catch |err| {
+                self.start_error = err;
+            };
+            self.started.store(true, .release);
+        }
+
+        fn cancel(ctx: *anyopaque, thread: *Thread) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            io_driver.cancelAccept(thread.ioContext(), &self.sub) catch {};
+        }
+
+        fn onEvent(ctx: *anyopaque, sub: *AcceptSubscription, event: AcceptEvent, io: io_request.IoContext) void {
+            _ = sub;
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            switch (event) {
+                .accepted => |handle| {
+                    if (io.worker) |raw| {
+                        const worker: *Thread = @ptrCast(@alignCast(raw));
+                        self.last_worker.store(worker.index, .release);
+                    }
+                    _ = linux.close(@intCast(handle));
+                    _ = self.accepted_count.fetchAdd(1, .acq_rel);
+                },
+                .terminal => |terminal| {
+                    self.terminal = terminal;
+                    self.terminal_done.store(true, .release);
+                },
+            }
+        }
+    };
+
+    var probe: Probe = .{ .fd = listener };
+    var start_workloads = [1]Workload{Workload.init(&probe, Probe.start)};
+    var cancel_workloads = [1]Workload{Workload.init(&probe, Probe.cancel)};
+    var start_loads = [1]u16{1};
+    var cancel_loads = [1]u16{1};
+    var clients: [2]i32 = .{ -1, -1 };
+    defer for (&clients) |*client| {
+        if (client.* >= 0) _ = linux.close(client.*);
+    };
+
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        pool.pushOne(1, .{ .workload = &start_workloads, .load = &start_loads }),
+    );
+    try Wait.flag(&probe.started);
+    try std.testing.expect(probe.start_error == null);
+
+    test_hooks.arm_accept_busy.store(true, .release);
+    try postPoolMigrationForTest(pool, 1);
+    try Wait.handback(pool);
+    try std.testing.expect(!probe.terminal_done.load(.acquire));
+
+    clients[0] = try Client.connect(&bound);
+    try Wait.count(&probe.accepted_count, 1);
+    try std.testing.expectEqual(@as(i32, 1), probe.last_worker.load(.acquire));
+    try std.testing.expect(!probe.terminal_done.load(.acquire));
+
+    // A later attempt moves the listener normally after the busy handoff.
+    try postPoolMigrationForTest(pool, 1);
+    try Wait.moved(pool);
+    clients[1] = try Client.connect(&bound);
+    try Wait.count(&probe.accepted_count, 2);
+    try std.testing.expectEqual(@as(i32, 0), probe.last_worker.load(.acquire));
+
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        pool.pushOne(0, .{ .workload = &cancel_workloads, .load = &cancel_loads }),
+    );
+    try Wait.flag(&probe.terminal_done);
+    switch (probe.terminal.?) {
+        .err => |err| try std.testing.expectEqual(error.Canceled, err),
+        .ok => return error.ExpectedCanceled,
+    }
 }

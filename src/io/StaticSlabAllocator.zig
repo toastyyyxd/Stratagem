@@ -1,6 +1,6 @@
 const std = @import("std");
 const VPA = @import("../mem/VirtualPageAllocator.zig");
-const conduit = @import("../mem/Conduit.zig");
+const conduit = @import("conduit");
 const cacheInvalidationSize = @import("../mem/PaddedAtomic.zig").cacheInvalidationSize;
 const iotaFill = @import("../utils/simd.zig").iotaFill;
 const copy = @import("../mem/copy.zig");
@@ -27,8 +27,11 @@ const Freelist = conduit.Conduit(.{
     .cross_cluster = false,
     .concurrency = .mpmc,
     .ordering = .fifo,
+    .priority = .exact_wait,
     .structure = .aos,
     .Item = u32,
+    .ExternalMutable = []u32,
+    .ExternalImmutable = []const u32,
     .Internal = conduit.View(u32),
 });
 
@@ -46,24 +49,23 @@ const Layout = struct {
         offset += Freelist.sizeOf(config.slab_count);
         offset = std.mem.alignForward(usize, offset, cacheInvalidationSize(false));
         layout.first_thread_stack = offset;
-        layout.thread_stack_stride = std.mem.alignForward(usize, @sizeOf(usize)+@sizeOf(u32)*@as(usize, config.thread_stack_count), cacheInvalidationSize(false));
+        layout.thread_stack_stride = std.mem.alignForward(usize, @sizeOf(usize) + @sizeOf(u32) * @as(usize, config.thread_stack_count), cacheInvalidationSize(false));
         offset += layout.thread_stack_stride * @as(usize, config.thread_stack_count);
         offset = std.mem.alignForward(usize, offset, cacheInvalidationSize(false));
         layout.slabs = offset;
         offset += config.slab_size * @as(usize, config.slab_count);
-        layout.size = offset;
+        // VPA reserves and releases whole pages, so round the size up.
+        layout.size = std.mem.alignForward(usize, offset, std.heap.pageSize());
         return layout;
     }
 };
 
-// config
 slab_size: usize,
 thread_stack_count: u16,
 spill_dealloc_threshold: u32,
 spill_eq_target: u32,
 spill_alloc_threshold: u32,
 
-// layout
 global_freelist: *Freelist,
 addr_first_thread_stack: usize,
 off_thread_stack_stride: usize,
@@ -82,14 +84,13 @@ pub fn alignOf() usize {
 }
 
 pub fn init(config: Config) !*Self {
-    // validate
     config.validate();
-    // alloc
     const layout = Layout.init(config);
     const addr_self = try VPA.reserveVirtualRegion(layout.size);
+    errdefer VPA.releaseVirtualRegion(addr_self, layout.size) catch {};
+    try VPA.commitVirtualPages(addr_self, layout.size);
     std.debug.assert(std.mem.isAligned(addr_self, Self.alignOf()));
     const self = @as(*Self, @ptrFromInt(addr_self));
-    // layout
     self.slab_size = config.slab_size;
     self.thread_stack_count = config.thread_stack_count;
     self.spill_eq_target = config.spill_eq_target;
@@ -100,7 +101,6 @@ pub fn init(config: Config) !*Self {
     self.thread_stack_capacity = config.thread_stack_size;
     self.addr_slabs = addr_self + layout.slabs;
     self.allocated_size = layout.size;
-    // init freelists
     var slab_i: u32 = 0;
     self.global_freelist = Freelist.initAtPtr(addr_self + layout.global_freelist, config.slab_count);
 
@@ -118,7 +118,7 @@ pub fn init(config: Config) !*Self {
         }
     }).cb);
     std.debug.assert(res != false);
-    
+
     return self;
 }
 
@@ -180,7 +180,7 @@ pub fn alloc(self: *Self, thread_idx: u16, buf: []u32) bool {
     return true;
 }
 
-pub fn dealloc(self: *Self, thread_idx: u16, buf: []u32) void {
+pub fn dealloc(self: *Self, thread_idx: u16, buf: []const u32) void {
     const stack = self.getThreadStack(thread_idx);
     if (buf.len > self.spill_dealloc_threshold) {
         const res = self.global_freelist.push(buf[0..]);
@@ -221,7 +221,7 @@ pub fn deinit(self: *Self) !void {
     const global_count: usize = @intCast(self.global_freelist.estimateCountLower());
     var total: usize = global_count;
     for (0..self.thread_stack_count) |i| {
-        const ts = self.getThreadStack(i);
+        const ts = self.getThreadStack(@intCast(i));
         total += ts.count.*;
     }
     std.debug.assert(total == slab_count);

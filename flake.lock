@@ -138,7 +138,6 @@
         "nixpkgs": "nixpkgs",
         "z-wgpu-native": "z-wgpu-native",
         "zig2nix": "zig2nix_2",
-        "zigwin32gen": "zigwin32gen",
         "zls-overlay": "zls-overlay_2"
       }
     },
@@ -212,19 +211,19 @@
         "zls-overlay": "zls-overlay"
       },
       "locked": {
-        "lastModified": 1794863711,
-        "narHash": "sha256-YFgTyUQSkyUcorsHsbl5AzCABVTRugeH5ZWdS9/3V/o=",
-        "ref": "main",
-        "rev": "cb455fce55fd5321200eb190fb8e176ae1d522f0",
-        "revCount": 33,
+        "lastModified": 1797335764,
+        "narHash": "sha256-bkt+H80x+LPUCpqdKEfgnb9c4OpQjDmTpSxIHkUn+oc=",
+        "ref": "refs/tags/v1.4.0-zig0.18-dev",
+        "rev": "cae1a26890e7aec5d0cb9e14e9a557ca4a98f58b",
+        "revCount": 75,
         "submodules": true,
         "type": "git",
-        "url": "file:///home/toasty/z-wgpu-native"
+        "url": "https://git.toastyx.dev/toasty/z-wgpu-native.git"
       },
       "original": {
-        "ref": "main",
+        "ref": "refs/tags/v1.4.0-zig0.18-dev",
         "type": "git",
-        "url": "file:///home/toasty/z-wgpu-native"
+        "url": "https://git.toastyx.dev/toasty/z-wgpu-native.git"
       }
     },
     "zig-flake": {
@@ -305,22 +304,6 @@
       "original": {
         "owner": "cloudef",
         "repo": "zig2nix",
-        "type": "github"
-      }
-    },
-    "zigwin32gen": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1791980097,
-        "narHash": "sha256-6z2AA96udPUMSG8m6vRAw+8f8OjxM9M1UiGksS/46XI=",
-        "owner": "marlersoft",
-        "repo": "zigwin32gen",
-        "rev": "d03e8715ecef111d9242bc5c2d834e6987d1fac7",
-        "type": "github"
-      },
-      "original": {
-        "owner": "marlersoft",
-        "repo": "zigwin32gen",
         "type": "github"
       }
     },

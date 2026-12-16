@@ -1,6 +1,3 @@
-//! Very minimal bump or reset allocator that allows committing and decommitting memory,
-//! for use with the VirtualPageAllocator.
-
 const std = @import("std");
 
 const Self = @This();
@@ -37,7 +34,6 @@ pub fn reset(self: *Self) void {
     self.end_index = 0;
 }
 
-// std.mem.Allocator interface
 pub fn allocator(self: *Self) std.mem.Allocator {
     return .{ .ptr = @ptrCast(@alignCast(self)), .vtable = &.{
         .alloc = alloc,
@@ -57,11 +53,11 @@ pub fn threadSafeAllocator(self: *Self) std.mem.Allocator {
 
 pub fn alloc(ctx: *anyopaque, n: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
     const self: *Self = @ptrCast(@alignCast(ctx));
-    _ = ra; // return address, unused.
+    _ = ra;
     const alignment_bytes = alignment.toByteUnits();
     const aligned_end_index = std.mem.alignForward(usize, self.end_index, alignment_bytes);
     const new_end_index = aligned_end_index + n;
-    if (new_end_index > self.capacity) return null; // OOM
+    if (new_end_index > self.capacity) return null;
     self.end_index = new_end_index;
     return self.ptr[aligned_end_index..];
 }
@@ -73,7 +69,7 @@ pub fn threadSafeAlloc(ctx: *anyopaque, n: usize, alignment: std.mem.Alignment, 
     while (true) {
         const aligned_end_index = std.mem.alignForward(usize, end_index, alignment_bytes);
         const new_end_index = aligned_end_index + n;
-        if (new_end_index > self.capacity) return null; // OOM
+        if (new_end_index > self.capacity) return null;
         end_index = @cmpxchgWeak(usize, &self.end_index, end_index, new_end_index, .seq_cst, .seq_cst) orelse
             return self.ptr[aligned_end_index..];
     }

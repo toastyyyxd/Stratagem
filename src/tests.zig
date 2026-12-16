@@ -1,9 +1,10 @@
 const std = @import("std");
 
-// Tests are in tests/ directory, this file is used to import them all.
-
 comptime {
+    _ = @import("io/StaticSlabAllocator.zig");
+    _ = @import("io/buffer_pool.zig");
+    _ = @import("orca/ThreadPool.zig");
+    _ = @import("tests/thread_pool.zig");
     _ = @import("tests/zig_serializer.zig");
     _ = @import("utils/cpu.zig");
-    //_ = @import("orca/ThreadPool.zig");
 }
