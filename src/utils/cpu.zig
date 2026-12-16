@@ -38,7 +38,8 @@ threads: []PhysThreadId,
 
 fn do(r: c_int) !void {
     if (r >= 0) return;
-    const errno = hwloc.__errno_location().*;
+    // we read libc errno because hwloc sets it, and the accessor name differs on macOS
+    const errno = std.c._errno().*;
     if (errno == hwloc.ENOSYS) return error.UnsupportedSystem;
     if (errno == hwloc.ENOMEM) return error.OutOfMemory;
     if (errno == hwloc.EINVAL) return error.BadHwlocAbi;

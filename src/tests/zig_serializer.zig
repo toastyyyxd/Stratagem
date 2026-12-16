@@ -1,6 +1,14 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const serializer = @import("../utils/zig_serializer.zig");
 const diffz = @import("diffz");
+
+// x86_64_win is only available on x86_64, so the test reflects it as .winapi there.
+const has_x86_64_win = builtin.cpu.arch == .x86_64;
+const VariadicFn = if (has_x86_64_win)
+    *const fn (u32, ...) callconv(.{ .x86_64_win = .{} }) void
+else
+    *const fn (u32, ...) callconv(.c) void;
 
 const TestItems = struct {
     pub fn GenericType(comptime T: type, comptime value: T) type {
@@ -49,7 +57,7 @@ const TestItems = struct {
         v: *const fn (u32, f32) bool,
         w: *const fn (noalias *u32) void,
         x: *const fn (anytype) void,
-        y: *const fn (u32, ...) callconv(.{ .x86_64_win = .{} }) void,
+        y: VariadicFn,
         z: *const fn () callconv(.c) void,
         aa: [*:0]allowzero align(64) const volatile u8,
         bb: *const fn () void = &uselessFunction,
@@ -62,6 +70,11 @@ const TestItems = struct {
 };
 
 test "try to generate declaration from some vomit of a type - should match expected" {
+    const expected_y = if (has_x86_64_win)
+        "\n    y: *const fn (u32, ...) callconv(.winapi) void,\n"
+    else
+        "\n    y: *const fn (u32, ...) callconv(.c) void,\n";
+
     const expected =
         \\pub const Hammer = struct {
         \\    a: u32,
@@ -109,7 +122,7 @@ test "try to generate declaration from some vomit of a type - should match expec
         \\    v: *const fn (u32, f32) bool,
         \\    w: *const fn (noalias *u32) void,
         \\    x: *const fn(anytype) void,
-        \\    y: *const fn (u32, ...) callconv(.winapi) void,
+    ++ expected_y ++
         \\    z: *const fn () callconv(.c) void,
         \\    aa: [*:0]allowzero volatile align(64) const u8,
         \\    bb: *const fn () void = <function>,
